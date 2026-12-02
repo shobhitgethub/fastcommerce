@@ -1,4 +1,5 @@
-﻿import os
+import os
+from datetime import timezone, timedelta
 import razorpay
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
@@ -48,34 +49,6 @@ class VerifyPaymentPayload(BaseModel):
     razorpay_signature: str
     product_id: int
 
-@app.get("/")
-@app.get("/merchant")
-@app.get("/dashboard")
-@app.get("/dashboard.html")
-def merchant_dashboard():
-    if os.path.exists("dashboard.html"):
-        return FileResponse("dashboard.html")
-    return HTMLResponse("<h2>dashboard.html not found on server</h2>", status_code=404)
-
-@app.post("/api/create-store")
-def create_store(payload: CreateStorePayload):
-    try:
-        with engine.begin() as conn:
-            res = conn.execute(
-                text("INSERT INTO merchants (store_name, slug, email) VALUES (:name, :slug, :email) RETURNING id"),
-                {"name": payload.store_name, "slug": payload.slug.lower(), "email": payload.email}
-            )
-            merchant_id = res.fetchone()[0]
-
-            conn.execute(
-                text("INSERT INTO products (merchant_id, title, price_rupees) VALUES (:mid, :title, :price)"),
-                {"mid": merchant_id, "title": payload.product_title, "price": payload.price}
-            )
-    except IntegrityError:
-        raise HTTPException(status_code=400, detail="Store URL slug already taken.")
-    
-    return {"store_url": f"/store/{payload.slug.lower()}"}
-
 @app.get("/", response_class=HTMLResponse)
 def home():
     return """
@@ -109,6 +82,33 @@ def home():
     </html>
     """
 
+@app.get("/merchant")
+@app.get("/dashboard")
+@app.get("/dashboard.html")
+def merchant_dashboard():
+    if os.path.exists("dashboard.html"):
+        return FileResponse("dashboard.html")
+    return HTMLResponse("<h2>dashboard.html not found on server</h2>", status_code=404)
+
+@app.post("/api/create-store")
+def create_store(payload: CreateStorePayload):
+    try:
+        with engine.begin() as conn:
+            res = conn.execute(
+                text("INSERT INTO merchants (store_name, slug, email) VALUES (:name, :slug, :email) RETURNING id"),
+                {"name": payload.store_name, "slug": payload.slug.lower(), "email": payload.email}
+            )
+            merchant_id = res.fetchone()[0]
+
+            conn.execute(
+                text("INSERT INTO products (merchant_id, title, price_rupees) VALUES (:mid, :title, :price)"),
+                {"mid": merchant_id, "title": payload.product_title, "price": payload.price}
+            )
+    except IntegrityError:
+        raise HTTPException(status_code=400, detail="Store URL slug already taken.")
+    
+    return {"store_url": f"/store/{payload.slug.lower()}"}
+
 @app.get("/store/{slug}", response_class=HTMLResponse)
 def get_store(slug: str):
     with engine.connect() as conn:
@@ -131,14 +131,16 @@ def get_store(slug: str):
     <!DOCTYPE html>
     <html>
     <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>{store_name}</title>
         <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
         <style>
-            body {{ font-family: -apple-system, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; background: #f8fafc; margin: 0; }}
-            .card {{ background: white; padding: 32px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); width: 340px; text-align: center; }}
+            body {{ font-family: -apple-system, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; background: #f8fafc; margin: 0; padding: 16px; }}
+            .card {{ background: white; padding: 32px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); width: 100%; max-width: 380px; text-align: center; }}
             button {{ background: #0284c7; color: white; border: none; padding: 12px; width: 100%; border-radius: 6px; font-weight: bold; cursor: pointer; }}
             .delivery-box {{ display: none; margin-top: 20px; padding: 16px; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; }}
             .delivery-box a {{ color: #047857; font-weight: bold; text-decoration: underline; }}
+            .policies {{ margin-top: 20px; padding-top: 14px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #64748b; line-height: 1.5; text-align: left; }}
         </style>
     </head>
     <body>
@@ -153,6 +155,13 @@ def get_store(slug: str):
                 <h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>
                 <p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>
                 <a id="download-link" href="#" target="_blank">📥 Access Your Product Here</a>
+            </div>
+
+            <div class="policies">
+                <strong>Contact Us:</strong> support@codecraft.io | Noida, Uttar Pradesh, India<br>
+                <strong>Terms & Conditions:</strong> All digital products are licensed for personal and commercial use upon full payment. Access links are delivered immediately on screen after payment confirmation.<br>
+                <strong>Privacy Policy:</strong> Customer email and payment identifiers are collected strictly for order fulfillment and transaction verification. We do not sell or share personal data.<br>
+                <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of digital downloads, all sales are final and non-refundable once access is granted.
             </div>
         </div>
 
@@ -199,13 +208,6 @@ def get_store(slug: str):
                 rzp.open();
             }};
         </script>
-        <div class="policies">
-                <strong>Contact Us:</strong> support@codecraft.io | Noida, Uttar Pradesh, India<br>
-                <strong>Terms & Conditions:</strong> All digital products are licensed for personal and commercial use upon full payment. Access links are delivered immediately on screen after payment confirmation.<br>
-                <strong>Privacy Policy:</strong> Customer email and payment identifiers are collected strictly for order fulfillment and transaction verification. We do not sell or share personal data.<br>
-                <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of digital downloads, all sales are final and non-refundable once access is granted.
-            </div>
-        </div>
     </body>
     </html>
     """
@@ -319,28 +321,40 @@ def merchant_analytics(slug: str):
         """), {"mid": merchant_id}).fetchone()
 
         recent_orders = conn.execute(text("""
-            SELECT o.order_id, o.payment_id, p.title, o.amount_paid_rupees, o.merchant_share_rupees
+            SELECT o.order_id, o.payment_id, p.title, o.amount_paid_rupees, o.merchant_share_rupees, o.created_at
             FROM orders o
             JOIN products p ON o.product_id = p.id
             WHERE p.merchant_id = :mid AND o.status = 'paid'
             ORDER BY o.id DESC LIMIT 10
         """), {"mid": merchant_id}).fetchall()
 
+    ist = timezone(timedelta(hours=5, minutes=30))
+
+    def format_ist(dt):
+        if not dt:
+            return "—"
+        if isinstance(dt, str):
+            return dt
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ist).strftime("%d %b %Y, %I:%M %p IST")
+
     rows_html = "".join([
-        f"<tr><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>₹{r[3]}</td><td style='color:#16a34a; font-weight:600;'>₹{r[4]}</td></tr>"
+        f"<tr><td>{format_ist(r[5])}</td><td>{r[0]}</td><td>{r[1]}</td><td>{r[2]}</td><td>₹{r[3]}</td><td style='color:#16a34a; font-weight:600;'>₹{r[4]}</td></tr>"
         for r in recent_orders
-    ]) or "<tr><td colspan='5' style='text-align:center; color:#94a3b8;'>No orders yet</td></tr>"
+    ]) or "<tr><td colspan='6' style='text-align:center; color:#94a3b8;'>No orders yet</td></tr>"
 
     return f"""
     <!DOCTYPE html>
     <html>
     <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>{store_name} Analytics</title>
         <style>
             body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; margin: 0; padding: 40px 20px; }}
             .container {{ max-width: 900px; margin: 0 auto; }}
             h1 {{ color: #0f172a; margin-bottom: 24px; }}
-            .grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 32px; }}
+            .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 32px; }}
             .stat-card {{ background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.04); }}
             .stat-title {{ font-size: 13px; color: #64748b; font-weight: 600; text-transform: uppercase; }}
             .stat-value {{ font-size: 26px; font-weight: 700; color: #0f172a; margin-top: 8px; }}
@@ -376,6 +390,7 @@ def merchant_analytics(slug: str):
             <table>
                 <thead>
                     <tr>
+                        <th>Date & Time</th>
                         <th>Order ID</th>
                         <th>Payment ID</th>
                         <th>Product</th>
