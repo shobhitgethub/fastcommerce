@@ -1,7 +1,8 @@
 import os
+import json
 from datetime import timezone, timedelta
 import razorpay
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Header
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -48,6 +49,44 @@ class VerifyPaymentPayload(BaseModel):
     razorpay_payment_id: str
     razorpay_signature: str
     product_id: int
+
+def record_paid_order(razorpay_order_id: str, razorpay_payment_id: str, product_id: int) -> str:
+    """Idempotently records a paid order and returns the product delivery URL."""
+    with engine.begin() as conn:
+        row = conn.execute(text("""
+            SELECT p.price_rupees, COALESCE(p.delivery_file_url, 'https://github.com'), m.platform_fee_percent
+            FROM products p
+            JOIN merchants m ON p.merchant_id = m.id
+            WHERE p.id = :pid
+        """), {"pid": product_id}).fetchone()
+
+        if not row:
+            raise HTTPException(status_code=404, detail="Product not found")
+
+        price, delivery_url, fee_percent = row
+
+        existing = conn.execute(
+            text("SELECT id FROM orders WHERE order_id = :oid"),
+            {"oid": razorpay_order_id}
+        ).fetchone()
+
+        if not existing:
+            platform_cut = round(price * (fee_percent / 100.0), 2)
+            merchant_share = round(price - platform_cut, 2)
+
+            conn.execute(text("""
+                INSERT INTO orders (order_id, payment_id, product_id, amount_paid_rupees, platform_fee_rupees, merchant_share_rupees, status)
+                VALUES (:oid, :pid, :prod_id, :paid, :fee, :share, 'paid')
+            """), {
+                "oid": razorpay_order_id,
+                "pid": razorpay_payment_id,
+                "prod_id": product_id,
+                "paid": price,
+                "fee": platform_cut,
+                "share": merchant_share
+            })
+
+        return delivery_url
 
 @app.get("/", response_class=HTMLResponse)
 def home():
@@ -238,6 +277,7 @@ def create_dynamic_order(product_id: int):
         "currency": "INR",
         "receipt": f"rcpt_p_{product_id}",
         "notes": {
+            "product_id": str(product_id),
             "platform_fee_paise": str(platform_cut),
             "merchant_share_paise": str(merchant_share),
             "store_name": store_name
@@ -265,37 +305,53 @@ def verify_and_fulfill(payload: VerifyPaymentPayload):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid payment signature")
 
-    with engine.begin() as conn:
-        row = conn.execute(text("""
-            SELECT p.price_rupees, COALESCE(p.delivery_file_url, 'https://github.com'), m.platform_fee_percent
-            FROM products p
-            JOIN merchants m ON p.merchant_id = m.id
-            WHERE p.id = :pid
-        """), {"pid": payload.product_id}).fetchone()
-
-        if not row:
-            raise HTTPException(status_code=404, detail="Product not found")
-
-        price, delivery_url, fee_percent = row
-        platform_cut = round(price * (fee_percent / 100.0), 2)
-        merchant_share = round(price - platform_cut, 2)
-
-        conn.execute(text("""
-            INSERT INTO orders (order_id, payment_id, product_id, amount_paid_rupees, platform_fee_rupees, merchant_share_rupees, status)
-            VALUES (:oid, :pid, :prod_id, :paid, :fee, :share, 'paid')
-        """), {
-            "oid": payload.razorpay_order_id,
-            "pid": payload.razorpay_payment_id,
-            "prod_id": payload.product_id,
-            "paid": price,
-            "fee": platform_cut,
-            "share": merchant_share
-        })
+    delivery_url = record_paid_order(
+        razorpay_order_id=payload.razorpay_order_id,
+        razorpay_payment_id=payload.razorpay_payment_id,
+        product_id=payload.product_id
+    )
 
     return {
         "success": True,
         "download_url": delivery_url
     }
+
+@app.post("/api/webhook")
+async def razorpay_webhook(
+    request: Request,
+    x_razorpay_signature: str = Header(None)
+):
+    webhook_secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
+    if not webhook_secret or not client:
+        raise HTTPException(status_code=500, detail="Webhook secret or Razorpay client not configured.")
+
+    if not x_razorpay_signature:
+        raise HTTPException(status_code=400, detail="Missing X-Razorpay-Signature header")
+
+    raw_body = await request.body()
+    body_str = raw_body.decode("utf-8")
+
+    try:
+        client.utility.verify_webhook_signature(body_str, x_razorpay_signature, webhook_secret)
+    except razorpay.errors.SignatureVerificationError:
+        raise HTTPException(status_code=400, detail="Invalid webhook signature")
+
+    payload = json.loads(body_str)
+    if payload.get("event") == "payment.captured":
+        payment_entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
+        razorpay_order_id = payment_entity.get("order_id")
+        razorpay_payment_id = payment_entity.get("id")
+        notes = payment_entity.get("notes") or {}
+        product_id_raw = notes.get("product_id")
+
+        if razorpay_order_id and razorpay_payment_id and product_id_raw:
+            record_paid_order(
+                razorpay_order_id=razorpay_order_id,
+                razorpay_payment_id=razorpay_payment_id,
+                product_id=int(product_id_raw)
+            )
+
+    return {"status": "ok"}
 
 @app.get("/analytics/{slug}", response_class=HTMLResponse)
 def merchant_analytics(slug: str):
