@@ -76,6 +76,39 @@ def create_store(payload: CreateStorePayload):
     
     return {"store_url": f"/store/{payload.slug.lower()}"}
 
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>FastCommerce | Digital Storefront Platform</title>
+        <style>
+            body { font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px; }
+            .container { max-width: 640px; margin: 0 auto; background: #fff; padding: 28px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.06); }
+            h1 { margin-top: 0; font-size: 24px; }
+            .btn { display: inline-block; background: #0284c7; color: #fff; text-decoration: none; padding: 12px 20px; border-radius: 8px; font-weight: 600; margin: 12px 0; }
+            .policies { margin-top: 28px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #475569; line-height: 1.6; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>FastCommerce Digital Store</h1>
+            <p>Instant digital downloads, software templates, and developer toolkits delivered immediately upon payment verification.</p>
+            <p><strong>Featured Product:</strong> FastAPI Boilerplate Kit — <strong>₹499</strong></p>
+            <a href="/store/codecraft" class="btn">View Storefront & Buy Now</a>
+            <div class="policies">
+                <strong>Contact Us:</strong> support@codecraft.io | Noida, Uttar Pradesh, India<br>
+                <strong>Terms & Conditions:</strong> All digital products are licensed for personal and commercial use upon full payment. Access links are delivered immediately on screen after payment confirmation.<br>
+                <strong>Privacy Policy:</strong> Customer email and payment identifiers are collected strictly for order fulfillment and transaction verification. We do not sell or share personal data.<br>
+                <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of digital downloads, all sales are final and non-refundable once access is granted.
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+
 @app.get("/store/{slug}", response_class=HTMLResponse)
 def get_store(slug: str):
     with engine.connect() as conn:
@@ -166,6 +199,13 @@ def get_store(slug: str):
                 rzp.open();
             }};
         </script>
+        <div class="policies">
+                <strong>Contact Us:</strong> support@codecraft.io | Noida, Uttar Pradesh, India<br>
+                <strong>Terms & Conditions:</strong> All digital products are licensed for personal and commercial use upon full payment. Access links are delivered immediately on screen after payment confirmation.<br>
+                <strong>Privacy Policy:</strong> Customer email and payment identifiers are collected strictly for order fulfillment and transaction verification. We do not sell or share personal data.<br>
+                <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of digital downloads, all sales are final and non-refundable once access is granted.
+            </div>
+        </div>
     </body>
     </html>
     """
