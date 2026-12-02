@@ -1,5 +1,6 @@
 import os
 import json
+import html
 from datetime import timezone, timedelta
 import razorpay
 from fastapi import FastAPI, HTTPException, Request, Header
@@ -43,6 +44,13 @@ class CreateStorePayload(BaseModel):
     email: str
     product_title: str
     price: int
+
+class AddProductPayload(BaseModel):
+    slug: str
+    product_title: str
+    price: int
+    delivery_file_url: str = "https://github.com"
+    admin_key: str = ""
 
 class VerifyPaymentPayload(BaseModel):
     razorpay_order_id: str
@@ -90,25 +98,39 @@ def record_paid_order(razorpay_order_id: str, razorpay_payment_id: str, product_
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return """
+    with engine.connect() as conn:
+        products = conn.execute(text("""
+            SELECT p.title, p.price_rupees
+            FROM products p
+            JOIN merchants m ON p.merchant_id = m.id
+            WHERE m.slug = 'codecraft'
+            ORDER BY p.id ASC
+        """)).fetchall()
+
+    featured_html = "".join([
+        f"<p><strong>{html.escape(p[0])}</strong> — <strong>₹{p[1]}</strong></p>"
+        for p in products
+    ]) or "<p><strong>Featured Product:</strong> FastAPI Boilerplate Kit — <strong>₹499</strong></p>"
+
+    return f"""
     <!DOCTYPE html>
     <html>
     <head>
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>FastCommerce | Digital Storefront Platform</title>
         <style>
-            body { font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px; }
-            .container { max-width: 640px; margin: 0 auto; background: #fff; padding: 28px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.06); }
-            h1 { margin-top: 0; font-size: 24px; }
-            .btn { display: inline-block; background: #0284c7; color: #fff; text-decoration: none; padding: 12px 20px; border-radius: 8px; font-weight: 600; margin: 12px 0; }
-            .policies { margin-top: 28px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #475569; line-height: 1.6; }
+            body {{ font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px; }}
+            .container {{ max-width: 640px; margin: 0 auto; background: #fff; padding: 28px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.06); }}
+            h1 {{ margin-top: 0; font-size: 24px; }}
+            .btn {{ display: inline-block; background: #0284c7; color: #fff; text-decoration: none; padding: 12px 20px; border-radius: 8px; font-weight: 600; margin: 12px 0; }}
+            .policies {{ margin-top: 28px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #475569; line-height: 1.6; }}
         </style>
     </head>
     <body>
         <div class="container">
             <h1>FastCommerce Digital Store</h1>
             <p>Instant digital downloads, software templates, and developer toolkits delivered immediately upon payment verification.</p>
-            <p><strong>Featured Product:</strong> FastAPI Boilerplate Kit — <strong>₹499</strong></p>
+            {featured_html}
             <a href="/store/codecraft" class="btn">View Storefront & Buy Now</a>
             <div class="policies">
                 <strong>Contact Us:</strong> support@codecraft.io | Noida, Uttar Pradesh, India<br>
@@ -135,7 +157,7 @@ def create_store(payload: CreateStorePayload):
         with engine.begin() as conn:
             res = conn.execute(
                 text("INSERT INTO merchants (store_name, slug, email) VALUES (:name, :slug, :email) RETURNING id"),
-                {"name": payload.store_name, "slug": payload.slug.lower(), "email": payload.email}
+                {"name": payload.store_name, "slug": payload.slug.lower().strip(), "email": payload.email}
             )
             merchant_id = res.fetchone()[0]
 
@@ -146,54 +168,124 @@ def create_store(payload: CreateStorePayload):
     except IntegrityError:
         raise HTTPException(status_code=400, detail="Store URL slug already taken.")
     
-    return {"store_url": f"/store/{payload.slug.lower()}"}
+    return {"store_url": f"/store/{payload.slug.lower().strip()}"}
+
+@app.post("/api/add-product")
+def add_product(payload: AddProductPayload):
+    expected_admin = os.getenv("ADMIN_SECRET", "").strip()
+    if expected_admin and payload.admin_key.strip() != expected_admin:
+        raise HTTPException(status_code=403, detail="Invalid admin key.")
+
+    if payload.price < 1:
+        raise HTTPException(status_code=400, detail="Price must be at least ₹1.")
+
+    clean_slug = payload.slug.lower().strip()
+    clean_url = payload.delivery_file_url.strip() or "https://github.com"
+
+    with engine.begin() as conn:
+        merchant = conn.execute(
+            text("SELECT id, store_name FROM merchants WHERE slug = :slug"),
+            {"slug": clean_slug}
+        ).fetchone()
+
+        if not merchant:
+            raise HTTPException(status_code=404, detail=f"Store '{clean_slug}' not found.")
+
+        merchant_id, store_name = merchant
+        res = conn.execute(
+            text("""
+                INSERT INTO products (merchant_id, title, price_rupees, delivery_file_url)
+                VALUES (:mid, :title, :price, :url)
+                RETURNING id
+            """),
+            {
+                "mid": merchant_id,
+                "title": payload.product_title.strip(),
+                "price": payload.price,
+                "url": clean_url
+            }
+        )
+        new_product_id = res.fetchone()[0]
+
+    return {
+        "success": True,
+        "product_id": new_product_id,
+        "store_name": store_name,
+        "store_url": f"/store/{clean_slug}"
+    }
 
 @app.get("/store/{slug}", response_class=HTMLResponse)
 def get_store(slug: str):
     with engine.connect() as conn:
-        row = conn.execute(text("""
-            SELECT m.store_name, p.id, p.title, p.price_rupees, m.platform_fee_percent
-            FROM merchants m
-            JOIN products p ON m.id = p.merchant_id
-            WHERE m.slug = :slug
-            LIMIT 1
-        """), {"slug": slug.lower()}).fetchone()
+        merchant = conn.execute(
+            text("SELECT id, store_name, platform_fee_percent FROM merchants WHERE slug = :slug"),
+            {"slug": slug.lower()}
+        ).fetchone()
 
-    if not row:
-        raise HTTPException(status_code=404, detail=f"Store '{slug}' not found.")
+        if not merchant:
+            raise HTTPException(status_code=404, detail=f"Store '{slug}' not found.")
 
-    store_name, prod_id, prod_title, price, fee_percent = row
-    merchant_share = int(price * (1 - (fee_percent / 100.0)))
-    platform_cut = price - merchant_share
+        merchant_id, store_name, fee_percent = merchant
+
+        products = conn.execute(text("""
+            SELECT id, title, price_rupees
+            FROM products
+            WHERE merchant_id = :mid
+            ORDER BY id ASC
+        """), {"mid": merchant_id}).fetchall()
+
+    if not products:
+        raise HTTPException(status_code=404, detail=f"No products listed in '{slug}' yet.")
+
+    safe_store_name = html.escape(store_name)
+    cards_html = []
+
+    for prod_id, prod_title, price in products:
+        safe_title = html.escape(prod_title)
+        merchant_share = int(price * (1 - (fee_percent / 100.0)))
+        platform_cut = price - merchant_share
+
+        cards_html.append(f"""
+            <div class="card" id="product-card-{prod_id}">
+                <span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>
+                <h2 style="margin: 12px 0;">{safe_title}</h2>
+                <h1 style="color: #0f172a;">₹{price}</h1>
+                <button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {json.dumps(prod_title)})">Buy Now</button>
+                <p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>
+                
+                <div id="delivery-{prod_id}" class="delivery-box">
+                    <h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>
+                    <p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>
+                    <a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>
+                </div>
+            </div>
+        """)
+
+    all_cards = "\n".join(cards_html)
 
     return f"""
     <!DOCTYPE html>
     <html>
     <head>
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>{store_name}</title>
+        <title>{safe_store_name}</title>
         <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
         <style>
-            body {{ font-family: -apple-system, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; background: #f8fafc; margin: 0; padding: 16px; }}
-            .card {{ background: white; padding: 32px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); width: 100%; max-width: 380px; text-align: center; }}
-            button {{ background: #0284c7; color: white; border: none; padding: 12px; width: 100%; border-radius: 6px; font-weight: bold; cursor: pointer; }}
+            body {{ font-family: -apple-system, sans-serif; background: #f8fafc; margin: 0; padding: 24px 16px; }}
+            .wrapper {{ max-width: 820px; margin: 0 auto; }}
+            .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 20px; justify-items: center; }}
+            .card {{ background: white; padding: 28px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); width: 100%; max-width: 380px; text-align: center; box-sizing: border-box; }}
+            button {{ background: #0284c7; color: white; border: none; padding: 12px; width: 100%; border-radius: 6px; font-weight: bold; font-size: 15px; cursor: pointer; }}
+            button:hover {{ background: #0369a1; }}
             .delivery-box {{ display: none; margin-top: 20px; padding: 16px; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; }}
             .delivery-box a {{ color: #047857; font-weight: bold; text-decoration: underline; }}
-            .policies {{ margin-top: 20px; padding-top: 14px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #64748b; line-height: 1.5; text-align: left; }}
+            .policies {{ max-width: 680px; margin: 28px auto 0; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #64748b; line-height: 1.5; text-align: left; }}
         </style>
     </head>
     <body>
-        <div class="card" id="product-card">
-            <span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {store_name}</span>
-            <h2 style="margin: 12px 0;">{prod_title}</h2>
-            <h1 style="color: #0f172a;">₹{price}</h1>
-            <button id="buy-btn">Buy Now</button>
-            <p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>
-            
-            <div id="delivery" class="delivery-box">
-                <h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>
-                <p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>
-                <a id="download-link" href="#" target="_blank">📥 Access Your Product Here</a>
+        <div class="wrapper">
+            <div class="grid">
+                {all_cards}
             </div>
 
             <div class="policies">
@@ -205,8 +297,8 @@ def get_store(slug: str):
         </div>
 
         <script>
-            document.getElementById('buy-btn').onclick = async function() {{
-                const res = await fetch('/api/order/{prod_id}', {{ method: 'POST' }});
+            async function startCheckout(productId, productTitle) {{
+                const res = await fetch('/api/order/' + productId, {{ method: 'POST' }});
                 const data = await res.json();
                 
                 if (!res.ok) {{
@@ -218,8 +310,8 @@ def get_store(slug: str):
                     "key": data.key_id,
                     "amount": data.amount,
                     "currency": "INR",
-                    "name": "{store_name}",
-                    "description": "{prod_title}",
+                    "name": {json.dumps(store_name)},
+                    "description": productTitle,
                     "order_id": data.order_id,
                     "handler": async function(response) {{
                         const verifyRes = await fetch('/api/verify-and-fulfill', {{
@@ -229,14 +321,14 @@ def get_store(slug: str):
                                 razorpay_order_id: response.razorpay_order_id,
                                 razorpay_payment_id: response.razorpay_payment_id,
                                 razorpay_signature: response.razorpay_signature,
-                                product_id: {prod_id}
+                                product_id: productId
                             }})
                         }});
                         const result = await verifyRes.json();
                         if (result.success) {{
-                            document.getElementById('buy-btn').style.display = 'none';
-                            const deliveryBox = document.getElementById('delivery');
-                            const dlLink = document.getElementById('download-link');
+                            document.getElementById('buy-btn-' + productId).style.display = 'none';
+                            const deliveryBox = document.getElementById('delivery-' + productId);
+                            const dlLink = document.getElementById('download-link-' + productId);
                             dlLink.href = result.download_url;
                             deliveryBox.style.display = 'block';
                         }} else {{
@@ -245,7 +337,7 @@ def get_store(slug: str):
                     }}
                 }});
                 rzp.open();
-            }};
+            }}
         </script>
     </body>
     </html>
