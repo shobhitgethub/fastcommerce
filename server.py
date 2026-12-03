@@ -416,7 +416,7 @@ def get_store(slug: str):
                 <h1 style="color: #0f172a;">₹{price}</h1>
                 <button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {json.dumps(prod_title)})">Buy Now</button>
                 <p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>
-                
+
                 <div id="delivery-{prod_id}" class="delivery-box">
                     <h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>
                     <p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>
@@ -427,7 +427,7 @@ def get_store(slug: str):
 
     all_cards = "\n".join(cards_html)
 
-    return f"""
+    page_html = f"""
     <!DOCTYPE html>
     <html>
     <head>
@@ -461,51 +461,52 @@ def get_store(slug: str):
         </div>
 
         <script>
-            async function startCheckout(productId, productTitle) {{
-                const res = await fetch('/api/order/' + productId, {{ method: 'POST' }});
+            async function startCheckout(productId, productTitle) {
+                const res = await fetch('/api/order/' + productId, { method: 'POST' });
                 const data = await res.json();
-                
-                if (!res.ok) {{
+
+                if (!res.ok) {
                     alert(data.detail || "Error generating order");
                     return;
-                }}
-                
-                const rzp = new Razorpay({{
+                }
+
+                const rzp = new Razorpay({
                     "key": data.key_id,
                     "amount": data.amount,
                     "currency": "INR",
-                    "name": {json.dumps(store_name)},
+                    "name": __STORE_NAME__,
                     "description": productTitle,
                     "order_id": data.order_id,
-                    "handler": async function(response) {{
-                        const verifyRes = await fetch('/api/verify-and-fulfill', {{
+                    "handler": async function(response) {
+                        const verifyRes = await fetch('/api/verify-and-fulfill', {
                             method: 'POST',
-                            headers: {{ 'Content-Type': 'application/json' }},
-                            body: JSON.stringify({{
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
                                 razorpay_order_id: response.razorpay_order_id,
                                 razorpay_payment_id: response.razorpay_payment_id,
                                 razorpay_signature: response.razorpay_signature,
                                 product_id: productId
-                            }})
-                        }});
+                            })
+                        });
                         const result = await verifyRes.json();
-                        if (result.success) {{
+                        if (result.success) {
                             document.getElementById('buy-btn-' + productId).style.display = 'none';
                             const deliveryBox = document.getElementById('delivery-' + productId);
                             const dlLink = document.getElementById('download-link-' + productId);
                             dlLink.href = result.download_url;
                             deliveryBox.style.display = 'block';
-                        }} else {{
+                        } else {
                             alert("Payment verification failed.");
-                        }}
-                    }}
-                }});
+                        }
+                    }
+                });
                 rzp.open();
-            }}
+            }
         </script>
     </body>
     </html>
     """
+    return page_html.replace("__STORE_NAME__", json.dumps(store_name))
 
 @app.post("/api/order/{product_id}")
 def create_dynamic_order(product_id: int):
