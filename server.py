@@ -11,7 +11,6 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from db import engine, init_db
 
-
 load_dotenv()
 
 key_id = os.getenv("RAZORPAY_KEY_ID", "")
@@ -19,6 +18,7 @@ key_secret = os.getenv("RAZORPAY_KEY_SECRET", "")
 client = razorpay.Client(auth=(key_id, key_secret)) if (key_id and key_secret) else None
 
 app = FastAPI(title="FastCommerce Engine")
+
 
 def seed_default_store():
     with engine.begin() as conn:
@@ -35,11 +35,11 @@ def seed_default_store():
             )
 
 
-
 @app.on_event("startup")
 def startup():
     init_db()
     seed_default_store()
+
 
 class CreateStorePayload(BaseModel):
     store_name: str
@@ -48,6 +48,7 @@ class CreateStorePayload(BaseModel):
     product_title: str
     price: int
 
+
 class AddProductPayload(BaseModel):
     slug: str
     product_title: str
@@ -55,11 +56,13 @@ class AddProductPayload(BaseModel):
     delivery_file_url: str = "https://github.com"
     admin_key: str = ""
 
+
 class VerifyPaymentPayload(BaseModel):
     razorpay_order_id: str
     razorpay_payment_id: str
     razorpay_signature: str
     product_id: int
+
 
 def record_paid_order(razorpay_order_id: str, razorpay_payment_id: str, product_id: int) -> str:
     """Idempotently records a paid order and returns the product delivery URL."""
@@ -98,6 +101,7 @@ def record_paid_order(razorpay_order_id: str, razorpay_payment_id: str, product_
             })
 
         return delivery_url
+
 
 @app.get("/", response_class=HTMLResponse)
 def home():
@@ -145,6 +149,7 @@ def home():
     </body>
     </html>
     """
+
 
 @app.get("/merchant", response_class=HTMLResponse)
 @app.get("/dashboard", response_class=HTMLResponse)
@@ -318,6 +323,7 @@ def merchant_dashboard():
 </body>
 </html>"""
 
+
 @app.post("/api/create-store")
 def create_store(payload: CreateStorePayload):
     try:
@@ -336,6 +342,7 @@ def create_store(payload: CreateStorePayload):
         raise HTTPException(status_code=400, detail="Store URL slug already taken.")
 
     return {"store_url": f"/store/{payload.slug.lower().strip()}"}
+
 
 @app.post("/api/add-product")
 def add_product(payload: AddProductPayload):
@@ -381,6 +388,7 @@ def add_product(payload: AddProductPayload):
         "store_url": f"/store/{clean_slug}"
     }
 
+
 @app.get("/store/{slug}", response_class=HTMLResponse)
 def get_store(slug: str):
     with engine.connect() as conn:
@@ -408,27 +416,27 @@ def get_store(slug: str):
     cards_html = []
 
     for prod_id, prod_title, price in products:
-            safe_title = html.escape(prod_title)
-            merchant_share = int(price * (1 - (fee_percent / 100.0)))
-            platform_cut = price - merchant_share
-            safe_js_title = html.escape(json.dumps(prod_title), quote=True)
-    
-            cards_html.append(
-                f'<div class="card" id="product-card-{prod_id}">'
-                f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
-                f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
-                f'<h1 style="color: #0f172a;">₹{price}</h1>'
-                f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
-                f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
-                f'<div id="delivery-{prod_id}" class="delivery-box">'
-                f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
-                f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>'
-                f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
-                f'</div>'
-                f'</div>'
-            )
-    
-        all_cards = "\n".join(cards_html)
+        safe_title = html.escape(prod_title)
+        merchant_share = int(price * (1 - (fee_percent / 100.0)))
+        platform_cut = price - merchant_share
+        safe_js_title = html.escape(json.dumps(prod_title), quote=True)
+
+        cards_html.append(
+            f'<div class="card" id="product-card-{prod_id}">'
+            f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
+            f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
+            f'<h1 style="color: #0f172a;">₹{price}</h1>'
+            f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
+            f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
+            f'<div id="delivery-{prod_id}" class="delivery-box">'
+            f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
+            f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>'
+            f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
+            f'</div>'
+            f'</div>'
+        )
+
+    all_cards = "\n".join(cards_html)
 
     page_html = """
     <!DOCTYPE html>
@@ -516,6 +524,7 @@ def get_store(slug: str):
         .replace("__STORE_NAME__", json.dumps(store_name))
     )
 
+
 @app.post("/api/order/{product_id}")
 def create_dynamic_order(product_id: int):
     if not client:
@@ -555,6 +564,7 @@ def create_dynamic_order(product_id: int):
         "amount": total_paise
     }
 
+
 @app.post("/api/verify-and-fulfill")
 def verify_and_fulfill(payload: VerifyPaymentPayload):
     if not client:
@@ -580,6 +590,7 @@ def verify_and_fulfill(payload: VerifyPaymentPayload):
         "success": True,
         "download_url": delivery_url
     }
+
 
 @app.post("/api/webhook")
 async def razorpay_webhook(
@@ -617,6 +628,7 @@ async def razorpay_webhook(
             )
 
     return {"status": "ok"}
+
 
 @app.get("/analytics/{slug}", response_class=HTMLResponse)
 def merchant_analytics(slug: str):
