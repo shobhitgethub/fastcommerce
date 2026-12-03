@@ -331,7 +331,7 @@ def create_store(payload: CreateStorePayload):
             )
     except IntegrityError:
         raise HTTPException(status_code=400, detail="Store URL slug already taken.")
-    
+
     return {"store_url": f"/store/{payload.slug.lower().strip()}"}
 
 @app.post("/api/add-product")
@@ -408,48 +408,48 @@ def get_store(slug: str):
         safe_title = html.escape(prod_title)
         merchant_share = int(price * (1 - (fee_percent / 100.0)))
         platform_cut = price - merchant_share
+        js_title = json.dumps(prod_title)
 
-        cards_html.append(f"""
-            <div class="card" id="product-card-{prod_id}">
-                <span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>
-                <h2 style="margin: 12px 0;">{safe_title}</h2>
-                <h1 style="color: #0f172a;">₹{price}</h1>
-                <button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {json.dumps(prod_title)})">Buy Now</button>
-                <p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>
-
-                <div id="delivery-{prod_id}" class="delivery-box">
-                    <h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>
-                    <p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>
-                    <a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>
-                </div>
-            </div>
-        """)
+        cards_html.append(
+            f'<div class="card" id="product-card-{prod_id}">'
+            f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
+            f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
+            f'<h1 style="color: #0f172a;">₹{price}</h1>'
+            f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {js_title})">Buy Now</button>'
+            f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
+            f'<div id="delivery-{prod_id}" class="delivery-box">'
+            f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
+            f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>'
+            f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
+            f'</div>'
+            f'</div>'
+        )
 
     all_cards = "\n".join(cards_html)
 
-    page_html = f"""
+    page_html = """
     <!DOCTYPE html>
     <html>
     <head>
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>{safe_store_name}</title>
+        <title>__STORE_TITLE__</title>
         <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
         <style>
-            body {{ font-family: -apple-system, sans-serif; background: #f8fafc; margin: 0; padding: 24px 16px; }}
-            .wrapper {{ max-width: 820px; margin: 0 auto; }}
-            .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 20px; justify-items: center; }}
-            .card {{ background: white; padding: 28px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); width: 100%; max-width: 380px; text-align: center; box-sizing: border-box; }}
-            button {{ background: #0284c7; color: white; border: none; padding: 12px; width: 100%; border-radius: 6px; font-weight: bold; font-size: 15px; cursor: pointer; }}
-            button:hover {{ background: #0369a1; }}
-            .delivery-box {{ display: none; margin-top: 20px; padding: 16px; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; }}
-            .delivery-box a {{ color: #047857; font-weight: bold; text-decoration: underline; }}
-            .policies {{ max-width: 680px; margin: 28px auto 0; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #64748b; line-height: 1.5; text-align: left; }}
+            body { font-family: -apple-system, sans-serif; background: #f8fafc; margin: 0; padding: 24px 16px; }
+            .wrapper { max-width: 820px; margin: 0 auto; }
+            .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 20px; justify-items: center; }
+            .card { background: white; padding: 28px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); width: 100%; max-width: 380px; text-align: center; box-sizing: border-box; }
+            button { background: #0284c7; color: white; border: none; padding: 12px; width: 100%; border-radius: 6px; font-weight: bold; font-size: 15px; cursor: pointer; }
+            button:hover { background: #0369a1; }
+            .delivery-box { display: none; margin-top: 20px; padding: 16px; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; }
+            .delivery-box a { color: #047857; font-weight: bold; text-decoration: underline; }
+            .policies { max-width: 680px; margin: 28px auto 0; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #64748b; line-height: 1.5; text-align: left; }
         </style>
     </head>
     <body>
         <div class="wrapper">
             <div class="grid">
-                {all_cards}
+                __ALL_CARDS__
             </div>
 
             <div class="policies">
@@ -506,7 +506,12 @@ def get_store(slug: str):
     </body>
     </html>
     """
-    return page_html.replace("__STORE_NAME__", json.dumps(store_name))
+    return (
+        page_html
+        .replace("__STORE_TITLE__", safe_store_name)
+        .replace("__ALL_CARDS__", all_cards)
+        .replace("__STORE_NAME__", json.dumps(store_name))
+    )
 
 @app.post("/api/order/{product_id}")
 def create_dynamic_order(product_id: int):
@@ -619,7 +624,7 @@ def merchant_analytics(slug: str):
         ).fetchone()
         if not merchant:
             raise HTTPException(status_code=404, detail="Store not found")
-            
+
         merchant_id, store_name = merchant
 
         total_orders, gross_rev, net_payout, total_fees = conn.execute(text("""
