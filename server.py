@@ -407,28 +407,28 @@ def get_store(slug: str):
     safe_store_name = html.escape(store_name)
     cards_html = []
 
-for prod_id, prod_title, price in products:
-        safe_title = html.escape(prod_title)
-        merchant_share = int(price * (1 - (fee_percent / 100.0)))
-        platform_cut = price - merchant_share
-        safe_js_title = html.escape(json.dumps(prod_title), quote=True)
-
-        cards_html.append(
-            f'<div class="card" id="product-card-{prod_id}">'
-            f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
-            f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
-            f'<h1 style="color: #0f172a;">₹{price}</h1>'
-            f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
-            f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
-            f'<div id="delivery-{prod_id}" class="delivery-box">'
-            f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
-            f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>'
-            f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
-            f'</div>'
-            f'</div>'
-        )
-
-    all_cards = "\n".join(cards_html)
+    for prod_id, prod_title, price in products:
+            safe_title = html.escape(prod_title)
+            merchant_share = int(price * (1 - (fee_percent / 100.0)))
+            platform_cut = price - merchant_share
+            safe_js_title = html.escape(json.dumps(prod_title), quote=True)
+    
+            cards_html.append(
+                f'<div class="card" id="product-card-{prod_id}">'
+                f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
+                f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
+                f'<h1 style="color: #0f172a;">₹{price}</h1>'
+                f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
+                f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
+                f'<div id="delivery-{prod_id}" class="delivery-box">'
+                f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
+                f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>'
+                f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
+                f'</div>'
+                f'</div>'
+            )
+    
+        all_cards = "\n".join(cards_html)
 
     page_html = """
     <!DOCTYPE html>
