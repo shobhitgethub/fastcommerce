@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from db import engine, init_db
 
+
 load_dotenv()
 
 key_id = os.getenv("RAZORPAY_KEY_ID", "")
@@ -32,6 +33,8 @@ def seed_default_store():
                 text("INSERT INTO products (merchant_id, title, price_rupees, delivery_file_url) VALUES (:mid, :title, :price, :url)"),
                 {"mid": merchant_id, "title": "FastAPI Boilerplate Kit", "price": 499, "url": "https://github.com"}
             )
+
+
 
 @app.on_event("startup")
 def startup():
