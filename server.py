@@ -4,7 +4,7 @@ import html
 from datetime import timezone, timedelta
 import razorpay
 from fastapi import FastAPI, HTTPException, Request, Header
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from sqlalchemy import text
@@ -143,13 +143,177 @@ def home():
     </html>
     """
 
-@app.get("/merchant")
-@app.get("/dashboard")
-@app.get("/dashboard.html")
+@app.get("/merchant", response_class=HTMLResponse)
+@app.get("/dashboard", response_class=HTMLResponse)
+@app.get("/dashboard.html", response_class=HTMLResponse)
 def merchant_dashboard():
-    if os.path.exists("dashboard.html"):
-        return FileResponse("dashboard.html")
-    return HTMLResponse("<h2>dashboard.html not found on server</h2>", status_code=404)
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Platform Merchant Dashboard</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; margin: 0; padding: 24px 16px; }
+        .container { max-width: 600px; margin: 0 auto 24px; background: white; padding: 28px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.06); }
+        h1, h2 { font-size: 22px; color: #0f172a; margin-top: 0; margin-bottom: 6px; }
+        p { color: #64748b; font-size: 14px; margin-top: 0; margin-bottom: 20px; }
+        .form-group { margin-bottom: 14px; }
+        label { display: block; font-size: 13px; font-weight: 600; color: #334155; margin-bottom: 6px; }
+        input, textarea { width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 6px; box-sizing: border-box; font-size: 14px; }
+        button { background: #0284c7; color: white; border: none; padding: 12px 20px; border-radius: 6px; font-weight: 600; font-size: 15px; cursor: pointer; width: 100%; margin-top: 8px; }
+        button:hover { background: #0369a1; }
+        .btn-green { background: #16a34a; }
+        .btn-green:hover { background: #15803d; }
+        .result-box { margin-top: 20px; padding: 14px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; display: none; font-size: 14px; color: #166534; }
+        .result-box a { color: #15803d; font-weight: 600; word-break: break-all; }
+        .error-box { margin-top: 20px; padding: 14px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; display: none; font-size: 14px; color: #991b1b; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Add Product to Store</h1>
+        <p>Publish a new digital product to your live storefront.</p>
+
+        <form id="add-product-form">
+            <div class="form-group">
+                <label>Store URL Slug</label>
+                <input type="text" id="add_slug" value="codecraft" required>
+            </div>
+            <div class="form-group">
+                <label>Product Title</label>
+                <input type="text" id="add_title" placeholder="e.g. Python Data Engineering Kit" required>
+            </div>
+            <div class="form-group">
+                <label>Price (INR)</label>
+                <input type="number" id="add_price" min="1" placeholder="e.g. 299" required>
+            </div>
+            <div class="form-group">
+                <label>Delivery / Download URL</label>
+                <input type="url" id="add_url" placeholder="https://drive.google.com/... or https://github.com/..." required>
+            </div>
+            <div class="form-group">
+                <label>Admin Secret Password</label>
+                <input type="password" id="add_admin_key" placeholder="Enter your ADMIN_SECRET">
+            </div>
+            <button type="submit" class="btn-green">Publish Product</button>
+        </form>
+
+        <div id="add-result" class="result-box">
+            ✅ Product added! View it live on your storefront:<br>
+            <a id="add-store-link" href="#" target="_blank"></a>
+        </div>
+        <div id="add-error" class="error-box"></div>
+    </div>
+
+    <div class="container">
+        <h2>Create a New Storefront</h2>
+        <p>Set up a separate merchant store and initial product in under 60 seconds.</p>
+
+        <form id="store-form">
+            <div class="form-group">
+                <label>Store Name</label>
+                <input type="text" id="store_name" placeholder="e.g. Acme Tech Tools" required>
+            </div>
+            <div class="form-group">
+                <label>Store URL Slug</label>
+                <input type="text" id="slug" placeholder="e.g. acme-tools" required>
+            </div>
+            <div class="form-group">
+                <label>Merchant Email</label>
+                <input type="email" id="email" placeholder="owner@acme.com" required>
+            </div>
+            <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 20px 0;">
+            <div class="form-group">
+                <label>First Product Name</label>
+                <input type="text" id="prod_title" placeholder="e.g. Python Automation Playbook" required>
+            </div>
+            <div class="form-group">
+                <label>Price (INR)</label>
+                <input type="number" id="prod_price" min="1" placeholder="e.g. 500" required>
+            </div>
+            <button type="submit">Launch Store & Product</button>
+        </form>
+
+        <div id="result" class="result-box">
+            ✅ Store is live! Share your customer checkout link:<br>
+            <a id="store-link" href="#" target="_blank"></a>
+        </div>
+        <div id="store-error" class="error-box"></div>
+    </div>
+
+    <script>
+        document.getElementById('add-product-form').onsubmit = async function(e) {
+            e.preventDefault();
+            const resBox = document.getElementById('add-result');
+            const errBox = document.getElementById('add-error');
+            resBox.style.display = 'none';
+            errBox.style.display = 'none';
+
+            const payload = {
+                slug: document.getElementById('add_slug').value.trim(),
+                product_title: document.getElementById('add_title').value.trim(),
+                price: parseInt(document.getElementById('add_price').value),
+                delivery_file_url: document.getElementById('add_url').value.trim(),
+                admin_key: document.getElementById('add_admin_key').value
+            };
+
+            const res = await fetch('/api/add-product', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+
+            if (res.ok && data.store_url) {
+                const link = document.getElementById('add-store-link');
+                link.href = data.store_url;
+                link.innerText = window.location.origin + data.store_url;
+                resBox.style.display = 'block';
+                document.getElementById('add_title').value = '';
+                document.getElementById('add_price').value = '';
+                document.getElementById('add_url').value = '';
+            } else {
+                errBox.innerText = "❌ " + (data.detail || "Failed to add product.");
+                errBox.style.display = 'block';
+            }
+        };
+
+        document.getElementById('store-form').onsubmit = async function(e) {
+            e.preventDefault();
+            const resBox = document.getElementById('result');
+            const errBox = document.getElementById('store-error');
+            resBox.style.display = 'none';
+            errBox.style.display = 'none';
+
+            const payload = {
+                store_name: document.getElementById('store_name').value,
+                slug: document.getElementById('slug').value,
+                email: document.getElementById('email').value,
+                product_title: document.getElementById('prod_title').value,
+                price: parseInt(document.getElementById('prod_price').value)
+            };
+
+            const res = await fetch('/api/create-store', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+
+            if (res.ok && data.store_url) {
+                const link = document.getElementById('store-link');
+                link.href = data.store_url;
+                link.innerText = window.location.origin + data.store_url;
+                resBox.style.display = 'block';
+            } else {
+                errBox.innerText = "❌ " + (data.detail || "Failed to create store.");
+                errBox.style.display = 'block';
+            }
+        };
+    </script>
+</body>
+</html>"""
 
 @app.post("/api/create-store")
 def create_store(payload: CreateStorePayload):
