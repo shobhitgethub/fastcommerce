@@ -1,6 +1,7 @@
 import os
 import json
 import html
+import urllib.request
 from datetime import timezone, timedelta
 import razorpay
 from fastapi import FastAPI, HTTPException, Request, Header
@@ -64,11 +65,75 @@ class VerifyPaymentPayload(BaseModel):
     product_id: int
 
 
-def record_paid_order(razorpay_order_id: str, razorpay_payment_id: str, product_id: int) -> str:
-    """Idempotently records a paid order and returns the product delivery URL."""
+def send_delivery_email(to_email: str, product_title: str, delivery_url: str, payment_id: str):
+    """Sends a transactional receipt and download link via Resend HTTP API."""
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    from_email = os.getenv("FROM_EMAIL", "CodeCraft Store <onboarding@resend.dev>").strip()
+    if not api_key or not to_email:
+        return
+
+    body = json.dumps({
+        "from": from_email,
+        "to": [to_email],
+        "subject": f"Your Download Link: {product_title}",
+        "html": (
+            f"<div style='font-family:sans-serif;max-width:560px;margin:0 auto;padding:20px;'>"
+            f"<h2 style='color:#0f172a;'>Thank you for your purchase!</h2>"
+            f"<p style='color:#334155;'>Your payment (<strong>{html.escape(payment_id)}</strong>) for "
+            f"<strong>{html.escape(product_title)}</strong> has been verified.</p>"
+            f"<p style='margin:24px 0;'>"
+            f"<a href='{html.escape(delivery_url, quote=True)}' "
+            f"style='background:#0284c7;color:#ffffff;padding:12px 20px;border-radius:6px;text-decoration:none;font-weight:bold;'>"
+            f"Access Your Digital Product</a></p>"
+            f"<p style='font-size:12px;color:#64748b;'>If the button does not work, copy this link into your browser:<br>"
+            f"{html.escape(delivery_url)}</p>"
+            f"</div>"
+        )
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "FastCommerce/1.0"
+        },
+        method="POST"
+    )
+    try:
+        urllib.request.urlopen(req, timeout=10)
+    except Exception as e:
+        print(f"Email delivery warning: {e}")
+
+
+def fetch_buyer_email(razorpay_payment_id: str, fallback_email: str = "") -> str:
+    if fallback_email:
+        return fallback_email.strip()
+    if not client or not razorpay_payment_id:
+        return ""
+    try:
+        payment_info = client.payment.fetch(razorpay_payment_id)
+        return (payment_info.get("email") or "").strip()
+    except Exception as e:
+        print(f"Could not fetch buyer email from Razorpay: {e}")
+        return ""
+
+
+def record_paid_order(
+    razorpay_order_id: str,
+    razorpay_payment_id: str,
+    product_id: int,
+    buyer_email: str = ""
+) -> str:
+    """Idempotently records a paid order, sends delivery email once, and returns the delivery URL."""
+    should_send_email = False
+    product_title = ""
+    delivery_url = "https://github.com"
+
     with engine.begin() as conn:
         row = conn.execute(text("""
-            SELECT p.price_rupees, COALESCE(p.delivery_file_url, 'https://github.com'), m.platform_fee_percent
+            SELECT p.title, p.price_rupees, COALESCE(p.delivery_file_url, 'https://github.com'), m.platform_fee_percent
             FROM products p
             JOIN merchants m ON p.merchant_id = m.id
             WHERE p.id = :pid
@@ -77,7 +142,7 @@ def record_paid_order(razorpay_order_id: str, razorpay_payment_id: str, product_
         if not row:
             raise HTTPException(status_code=404, detail="Product not found")
 
-        price, delivery_url, fee_percent = row
+        product_title, price, delivery_url, fee_percent = row
 
         existing = conn.execute(
             text("SELECT id FROM orders WHERE order_id = :oid"),
@@ -99,8 +164,19 @@ def record_paid_order(razorpay_order_id: str, razorpay_payment_id: str, product_
                 "fee": platform_cut,
                 "share": merchant_share
             })
+            should_send_email = True
 
-        return delivery_url
+    if should_send_email:
+        recipient = fetch_buyer_email(razorpay_payment_id, buyer_email)
+        if recipient:
+            send_delivery_email(recipient, product_title, delivery_url, razorpay_payment_id)
+
+    return delivery_url
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -430,7 +506,7 @@ def get_store(slug: str):
             f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
             f'<div id="delivery-{prod_id}" class="delivery-box">'
             f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
-            f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully.</p>'
+            f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully. A copy has also been sent to your email.</p>'
             f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
             f'</div>'
             f'</div>'
@@ -617,6 +693,7 @@ async def razorpay_webhook(
         payment_entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
         razorpay_order_id = payment_entity.get("order_id")
         razorpay_payment_id = payment_entity.get("id")
+        buyer_email = (payment_entity.get("email") or "").strip()
         notes = payment_entity.get("notes") or {}
         product_id_raw = notes.get("product_id")
 
@@ -624,14 +701,19 @@ async def razorpay_webhook(
             record_paid_order(
                 razorpay_order_id=razorpay_order_id,
                 razorpay_payment_id=razorpay_payment_id,
-                product_id=int(product_id_raw)
+                product_id=int(product_id_raw),
+                buyer_email=buyer_email
             )
 
     return {"status": "ok"}
 
 
 @app.get("/analytics/{slug}", response_class=HTMLResponse)
-def merchant_analytics(slug: str):
+def merchant_analytics(slug: str, key: str = ""):
+    expected_admin = os.getenv("ADMIN_SECRET", "").strip()
+    if expected_admin and key.strip() != expected_admin:
+        raise HTTPException(status_code=403, detail="Unauthorized. Append ?key=YOUR_ADMIN_SECRET to view analytics.")
+
     with engine.connect() as conn:
         merchant = conn.execute(
             text("SELECT id, store_name FROM merchants WHERE slug = :slug"),
@@ -739,4 +821,3 @@ def merchant_analytics(slug: str):
     </body>
     </html>
     """
-    # testing
