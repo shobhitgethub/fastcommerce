@@ -548,52 +548,68 @@ def get_store(slug: str):
                 <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of digital downloads, all sales are final and non-refundable once access is granted.
             </div>
         </div>
-
         <script>
-            async function startCheckout(productId, productTitle) {
-                const res = await fetch('/api/order/' + productId, { method: 'POST' });
-                const data = await res.json();
-
-                if (!res.ok) {
-                    alert(data.detail || "Error generating order");
-                    return;
-                }
-
-                const rzp = new Razorpay({
-                    "key": data.key_id,
-                    "amount": data.amount,
-                    "currency": "INR",
-                    "name": __STORE_NAME__,
-                    "description": productTitle,
-                    "order_id": data.order_id,
-                    "handler": async function(response) {
-                        const verifyRes = await fetch('/api/verify-and-fulfill', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                razorpay_order_id: response.razorpay_order_id,
-                                razorpay_payment_id: response.razorpay_payment_id,
-                                razorpay_signature: response.razorpay_signature,
-                                product_id: productId
-                            })
-                        });
-                        const result = await verifyRes.json();
-                        if (result.success) {
-                            document.getElementById('buy-btn-' + productId).style.display = 'none';
-                            const deliveryBox = document.getElementById('delivery-' + productId);
-                            const dlLink = document.getElementById('download-link-' + productId);
-                            dlLink.href = result.download_url;
-                            deliveryBox.style.display = 'block';
-                        } else {
-                            alert("Payment verification failed.");
+                    async function startCheckout(productId, productTitle) {
+                        // 1. Validate and read the buyer's email input box
+                        const emailInput = document.getElementById('buyer-email-' + productId);
+                        const buyerEmail = emailInput ? emailInput.value.trim() : "";
+                        if (!buyerEmail || !buyerEmail.includes('@')) {
+                            alert("Please enter a valid email address to receive your download link.");
+                            if (emailInput) emailInput.focus();
+                            return;
                         }
+        
+                        const res = await fetch('/api/order/' + productId, { method: 'POST' });
+                        const data = await res.json();
+        
+                        if (!res.ok) {
+                            alert(data.detail || "Error generating order");
+                            return;
+                        }
+        
+                        const rzp = new Razorpay({
+                            "key": data.key_id,
+                            "amount": data.amount,
+                            "currency": "INR",
+                            "name": __STORE_NAME__,
+                            "description": productTitle,
+                            "order_id": data.order_id,
+                            // 2. Prefill buyer email inside Razorpay modal
+                            "prefill": {
+                                "email": buyerEmail
+                            },
+                            "handler": async function(response) {
+                                const verifyRes = await fetch('/api/verify-and-fulfill', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                        razorpay_order_id: response.razorpay_order_id,
+                                        razorpay_payment_id: response.razorpay_payment_id,
+                                        razorpay_signature: response.razorpay_signature,
+                                        product_id: productId,
+                                        // 3. Send buyerEmail to backend for Resend delivery
+                                        buyer_email: buyerEmail
+                                    })
+                                });
+                                const result = await verifyRes.json();
+                                if (result.success) {
+                                    // 4. Hide email input along with Buy Now button after payment
+                                    emailInput.style.display = 'none';
+                                    document.getElementById('buy-btn-' + productId).style.display = 'none';
+                                    const deliveryBox = document.getElementById('delivery-' + productId);
+                                    const dlLink = document.getElementById('download-link-' + productId);
+                                    dlLink.href = result.download_url;
+                                    deliveryBox.style.display = 'block';
+                                } else {
+                                    alert("Payment verification failed.");
+                                }
+                            }
+                        });
+                        rzp.open();
                     }
-                });
-                rzp.open();
-            }
-        </script>
-    </body>
-    </html>
+                </script>
+            </body>
+            </html>
     """
     return (
         page_html
