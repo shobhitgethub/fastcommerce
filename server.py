@@ -32,7 +32,7 @@ def seed_default_store():
             merchant_id = res.fetchone()[0]
             conn.execute(
                 text("INSERT INTO products (merchant_id, title, price_rupees, delivery_file_url) VALUES (:mid, :title, :price, :url)"),
-                {"mid": merchant_id, "title": "FastAPI Boilerplate Kit", "price": 499, "url": "https://github.com"}
+                {"mid": merchant_id, "title": "Testing Kit", "price": 1, "url": "https://github.com"}
             )
 
 
@@ -55,6 +55,19 @@ class AddProductPayload(BaseModel):
     product_title: str
     price: int
     delivery_file_url: str = "https://github.com"
+    admin_key: str = ""
+
+
+class UpdateProductPayload(BaseModel):
+    product_id: int
+    title: str
+    price: int
+    delivery_file_url: str
+    admin_key: str = ""
+
+
+class DeleteProductPayload(BaseModel):
+    product_id: int
     admin_key: str = ""
 
 
@@ -194,7 +207,7 @@ def home():
     featured_html = "".join([
         f"<p><strong>{html.escape(p[0])}</strong> — <strong>₹{p[1]}</strong></p>"
         for p in products
-    ]) or "<p><strong>Featured Product:</strong> FastAPI Boilerplate Kit — <strong>₹499</strong></p>"
+    ]) or "<p><strong>Featured Product:</strong> Testing Kit — <strong>₹1</strong></p>"
 
     return f"""
     <!DOCTYPE html>
@@ -232,7 +245,44 @@ def home():
 @app.get("/dashboard", response_class=HTMLResponse)
 @app.get("/dashboard.html", response_class=HTMLResponse)
 def merchant_dashboard():
-    return """<!DOCTYPE html>
+    with engine.connect() as conn:
+        existing_products = conn.execute(text("""
+            SELECT p.id, m.slug, p.title, p.price_rupees, COALESCE(p.delivery_file_url, 'https://github.com')
+            FROM products p
+            JOIN merchants m ON p.merchant_id = m.id
+            ORDER BY m.slug ASC, p.id ASC
+        """)).fetchall()
+
+    product_rows = []
+    for pid, m_slug, title, price, url in existing_products:
+        safe_slug = html.escape(m_slug)
+        safe_title = html.escape(title, quote=True)
+        safe_url = html.escape(url, quote=True)
+        product_rows.append(
+            f'<div class="prod-item" id="prod-row-{pid}">'
+            f'<div class="prod-meta">Store: <strong>{safe_slug}</strong> · ID #{pid}</div>'
+            f'<div class="form-group">'
+            f'<label>Title</label>'
+            f'<input type="text" id="edit-title-{pid}" value="{safe_title}">'
+            f'</div>'
+            f'<div class="form-group">'
+            f'<label>Price (INR)</label>'
+            f'<input type="number" id="edit-price-{pid}" min="1" value="{price}">'
+            f'</div>'
+            f'<div class="form-group">'
+            f'<label>Delivery / Download URL</label>'
+            f'<input type="url" id="edit-url-{pid}" value="{safe_url}">'
+            f'</div>'
+            f'<div class="btn-row">'
+            f'<button type="button" onclick="updateProduct({pid})">Save Changes</button>'
+            f'<button type="button" class="btn-red" onclick="deleteProduct({pid})">Delete</button>'
+            f'</div>'
+            f'</div>'
+        )
+
+    existing_products_html = "\n".join(product_rows) or '<p style="margin:0;">No products found yet.</p>'
+
+    dashboard_html = """<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -250,6 +300,12 @@ def merchant_dashboard():
         button:hover { background: #0369a1; }
         .btn-green { background: #16a34a; }
         .btn-green:hover { background: #15803d; }
+        .btn-red { background: #dc2626; }
+        .btn-red:hover { background: #b91c1c; }
+        .btn-row { display: flex; gap: 10px; }
+        .btn-row button { margin-top: 4px; }
+        .prod-item { border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 16px; background: #f8fafc; }
+        .prod-meta { font-size: 12px; color: #64748b; margin-bottom: 10px; text-transform: uppercase; }
         .result-box { margin-top: 20px; padding: 14px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; display: none; font-size: 14px; color: #166534; }
         .result-box a { color: #15803d; font-weight: 600; word-break: break-all; }
         .error-box { margin-top: 20px; padding: 14px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; display: none; font-size: 14px; color: #991b1b; }
@@ -292,6 +348,21 @@ def merchant_dashboard():
     </div>
 
     <div class="container">
+        <h2>Manage Existing Products</h2>
+        <p>Edit titles, prices, or download links, or delete unused items.</p>
+
+        <div class="form-group">
+            <label>Admin Secret Password (Required for Save / Delete)</label>
+            <input type="password" id="manage_admin_key" placeholder="Enter your ADMIN_SECRET">
+        </div>
+
+        <div id="manage-result" class="result-box" style="margin-bottom: 16px;"></div>
+        <div id="manage-error" class="error-box" style="margin-bottom: 16px;"></div>
+
+        __EXISTING_PRODUCTS__
+    </div>
+
+    <div class="container">
         <h2>Create a New Storefront</h2>
         <p>Set up a separate merchant store and initial product in under 60 seconds.</p>
 
@@ -328,6 +399,70 @@ def merchant_dashboard():
     </div>
 
     <script>
+        function getAdminSecret() {
+            return document.getElementById('manage_admin_key').value || document.getElementById('add_admin_key').value;
+        }
+
+        async function updateProduct(productId) {
+            const resBox = document.getElementById('manage-result');
+            const errBox = document.getElementById('manage-error');
+            resBox.style.display = 'none';
+            errBox.style.display = 'none';
+
+            const payload = {
+                product_id: productId,
+                title: document.getElementById('edit-title-' + productId).value.trim(),
+                price: parseInt(document.getElementById('edit-price-' + productId).value),
+                delivery_file_url: document.getElementById('edit-url-' + productId).value.trim(),
+                admin_key: getAdminSecret()
+            };
+
+            const res = await fetch('/api/update-product', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+
+            if (res.ok && data.success) {
+                resBox.innerText = "✅ Product #" + productId + " updated successfully.";
+                resBox.style.display = 'block';
+            } else {
+                errBox.innerText = "❌ " + (data.detail || "Failed to update product.");
+                errBox.style.display = 'block';
+            }
+        }
+
+        async function deleteProduct(productId) {
+            if (!confirm("Delete Product #" + productId + "? This cannot be undone.")) {
+                return;
+            }
+            const resBox = document.getElementById('manage-result');
+            const errBox = document.getElementById('manage-error');
+            resBox.style.display = 'none';
+            errBox.style.display = 'none';
+
+            const res = await fetch('/api/delete-product', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    product_id: productId,
+                    admin_key: getAdminSecret()
+                })
+            });
+            const data = await res.json();
+
+            if (res.ok && data.success) {
+                const row = document.getElementById('prod-row-' + productId);
+                if (row) row.remove();
+                resBox.innerText = "✅ Product #" + productId + " deleted.";
+                resBox.style.display = 'block';
+            } else {
+                errBox.innerText = "❌ " + (data.detail || "Failed to delete product.");
+                errBox.style.display = 'block';
+            }
+        }
+
         document.getElementById('add-product-form').onsubmit = async function(e) {
             e.preventDefault();
             const resBox = document.getElementById('add-result');
@@ -399,6 +534,7 @@ def merchant_dashboard():
     </script>
 </body>
 </html>"""
+    return dashboard_html.replace("__EXISTING_PRODUCTS__", existing_products_html)
 
 
 @app.post("/api/create-store")
@@ -466,6 +602,68 @@ def add_product(payload: AddProductPayload):
     }
 
 
+@app.post("/api/update-product")
+def update_product(payload: UpdateProductPayload):
+    expected_admin = os.getenv("ADMIN_SECRET", "").strip()
+    if expected_admin and payload.admin_key.strip() != expected_admin:
+        raise HTTPException(status_code=403, detail="Invalid admin key.")
+
+    if not payload.title.strip():
+        raise HTTPException(status_code=400, detail="Product title cannot be empty.")
+
+    if payload.price < 1:
+        raise HTTPException(status_code=400, detail="Price must be at least ₹1.")
+
+    with engine.begin() as conn:
+        res = conn.execute(
+            text("""
+                UPDATE products
+                SET title = :title, price_rupees = :price, delivery_file_url = :url
+                WHERE id = :pid
+                RETURNING id
+            """),
+            {
+                "pid": payload.product_id,
+                "title": payload.title.strip(),
+                "price": payload.price,
+                "url": payload.delivery_file_url.strip() or "https://github.com"
+            }
+        ).fetchone()
+
+        if not res:
+            raise HTTPException(status_code=404, detail="Product not found.")
+
+    return {"success": True}
+
+
+@app.post("/api/delete-product")
+def delete_product(payload: DeleteProductPayload):
+    expected_admin = os.getenv("ADMIN_SECRET", "").strip()
+    if expected_admin and payload.admin_key.strip() != expected_admin:
+        raise HTTPException(status_code=403, detail="Invalid admin key.")
+
+    with engine.begin() as conn:
+        has_orders = conn.execute(
+            text("SELECT id FROM orders WHERE product_id = :pid LIMIT 1"),
+            {"pid": payload.product_id}
+        ).fetchone()
+        if has_orders:
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot delete a product with existing paid orders. Edit its title/price instead."
+            )
+
+        res = conn.execute(
+            text("DELETE FROM products WHERE id = :pid RETURNING id"),
+            {"pid": payload.product_id}
+        ).fetchone()
+
+        if not res:
+            raise HTTPException(status_code=404, detail="Product not found.")
+
+    return {"success": True}
+
+
 @app.get("/store/{slug}", response_class=HTMLResponse)
 def get_store(slug: str):
     with engine.connect() as conn:
@@ -499,20 +697,20 @@ def get_store(slug: str):
         safe_js_title = html.escape(json.dumps(prod_title), quote=True)
 
         cards_html.append(
-                    f'<div class="card" id="product-card-{prod_id}">'
-                    f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
-                    f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
-                    f'<h1 style="color: #0f172a;">₹{price}</h1>'
-                    f'<input type="email" id="buyer-email-{prod_id}" placeholder="Enter your email for download link" required style="width:100%;padding:10px;margin-bottom:10px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;">'
-                    f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
-                    f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
-                    f'<div id="delivery-{prod_id}" class="delivery-box">'
-                    f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
-                    f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully. A copy has also been sent to your email.</p>'
-                    f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
-                    f'</div>'
-                    f'</div>'
-                )
+            f'<div class="card" id="product-card-{prod_id}">'
+            f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
+            f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
+            f'<h1 style="color: #0f172a;">₹{price}</h1>'
+            f'<input type="email" id="buyer-email-{prod_id}" placeholder="Enter your email for download link" required style="width:100%;padding:10px;margin-bottom:10px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;">'
+            f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
+            f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
+            f'<div id="delivery-{prod_id}" class="delivery-box">'
+            f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
+            f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully. A copy has also been sent to your email.</p>'
+            f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
+            f'</div>'
+            f'</div>'
+        )
 
     all_cards = "\n".join(cards_html)
 
@@ -549,67 +747,63 @@ def get_store(slug: str):
             </div>
         </div>
         <script>
-                    async function startCheckout(productId, productTitle) {
-                        // 1. Validate and read the buyer's email input box
-                        const emailInput = document.getElementById('buyer-email-' + productId);
-                        const buyerEmail = emailInput ? emailInput.value.trim() : "";
-                        if (!buyerEmail || !buyerEmail.includes('@')) {
-                            alert("Please enter a valid email address to receive your download link.");
-                            if (emailInput) emailInput.focus();
-                            return;
-                        }
-        
-                        const res = await fetch('/api/order/' + productId, { method: 'POST' });
-                        const data = await res.json();
-        
-                        if (!res.ok) {
-                            alert(data.detail || "Error generating order");
-                            return;
-                        }
-        
-                        const rzp = new Razorpay({
-                            "key": data.key_id,
-                            "amount": data.amount,
-                            "currency": "INR",
-                            "name": __STORE_NAME__,
-                            "description": productTitle,
-                            "order_id": data.order_id,
-                            // 2. Prefill buyer email inside Razorpay modal
-                            "prefill": {
-                                "email": buyerEmail
-                            },
-                            "handler": async function(response) {
-                                const verifyRes = await fetch('/api/verify-and-fulfill', {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({
-                                        razorpay_order_id: response.razorpay_order_id,
-                                        razorpay_payment_id: response.razorpay_payment_id,
-                                        razorpay_signature: response.razorpay_signature,
-                                        product_id: productId,
-                                        // 3. Send buyerEmail to backend for Resend delivery
-                                        buyer_email: buyerEmail
-                                    })
-                                });
-                                const result = await verifyRes.json();
-                                if (result.success) {
-                                    // 4. Hide email input along with Buy Now button after payment
-                                    emailInput.style.display = 'none';
-                                    document.getElementById('buy-btn-' + productId).style.display = 'none';
-                                    const deliveryBox = document.getElementById('delivery-' + productId);
-                                    const dlLink = document.getElementById('download-link-' + productId);
-                                    dlLink.href = result.download_url;
-                                    deliveryBox.style.display = 'block';
-                                } else {
-                                    alert("Payment verification failed.");
-                                }
-                            }
+            async function startCheckout(productId, productTitle) {
+                const emailInput = document.getElementById('buyer-email-' + productId);
+                const buyerEmail = emailInput ? emailInput.value.trim() : "";
+                if (!buyerEmail || !buyerEmail.includes('@')) {
+                    alert("Please enter a valid email address to receive your download link.");
+                    if (emailInput) emailInput.focus();
+                    return;
+                }
+
+                const res = await fetch('/api/order/' + productId, { method: 'POST' });
+                const data = await res.json();
+
+                if (!res.ok) {
+                    alert(data.detail || "Error generating order");
+                    return;
+                }
+
+                const rzp = new Razorpay({
+                    "key": data.key_id,
+                    "amount": data.amount,
+                    "currency": "INR",
+                    "name": __STORE_NAME__,
+                    "description": productTitle,
+                    "order_id": data.order_id,
+                    "prefill": {
+                        "email": buyerEmail
+                    },
+                    "handler": async function(response) {
+                        const verifyRes = await fetch('/api/verify-and-fulfill', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                razorpay_order_id: response.razorpay_order_id,
+                                razorpay_payment_id: response.razorpay_payment_id,
+                                razorpay_signature: response.razorpay_signature,
+                                product_id: productId,
+                                buyer_email: buyerEmail
+                            })
                         });
-                        rzp.open();
+                        const result = await verifyRes.json();
+                        if (result.success) {
+                            emailInput.style.display = 'none';
+                            document.getElementById('buy-btn-' + productId).style.display = 'none';
+                            const deliveryBox = document.getElementById('delivery-' + productId);
+                            const dlLink = document.getElementById('download-link-' + productId);
+                            dlLink.href = result.download_url;
+                            deliveryBox.style.display = 'block';
+                        } else {
+                            alert("Payment verification failed.");
+                        }
                     }
-                </script>
-            </body>
-            </html>
+                });
+                rzp.open();
+            }
+        </script>
+    </body>
+    </html>
     """
     return (
         page_html
@@ -675,12 +869,12 @@ def verify_and_fulfill(payload: VerifyPaymentPayload):
         raise HTTPException(status_code=400, detail="Invalid payment signature")
 
     delivery_url = record_paid_order(
-            razorpay_order_id=payload.razorpay_order_id,
-            razorpay_payment_id=payload.razorpay_payment_id,
-            product_id=payload.product_id,
-            buyer_email=payload.buyer_email
-        )
-    
+        razorpay_order_id=payload.razorpay_order_id,
+        razorpay_payment_id=payload.razorpay_payment_id,
+        product_id=payload.product_id,
+        buyer_email=payload.buyer_email
+    )
+
     return {
         "success": True,
         "download_url": delivery_url
