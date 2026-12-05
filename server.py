@@ -63,6 +63,7 @@ class VerifyPaymentPayload(BaseModel):
     razorpay_payment_id: str
     razorpay_signature: str
     product_id: int
+    buyer_email: str = ""
 
 
 def send_delivery_email(to_email: str, product_title: str, delivery_url: str, payment_id: str):
@@ -498,19 +499,20 @@ def get_store(slug: str):
         safe_js_title = html.escape(json.dumps(prod_title), quote=True)
 
         cards_html.append(
-            f'<div class="card" id="product-card-{prod_id}">'
-            f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
-            f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
-            f'<h1 style="color: #0f172a;">₹{price}</h1>'
-            f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
-            f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
-            f'<div id="delivery-{prod_id}" class="delivery-box">'
-            f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
-            f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully. A copy has also been sent to your email.</p>'
-            f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
-            f'</div>'
-            f'</div>'
-        )
+                    f'<div class="card" id="product-card-{prod_id}">'
+                    f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
+                    f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
+                    f'<h1 style="color: #0f172a;">₹{price}</h1>'
+                    f'<input type="email" id="buyer-email-{prod_id}" placeholder="Enter your email for download link" required style="width:100%;padding:10px;margin-bottom:10px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;">'
+                    f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
+                    f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
+                    f'<div id="delivery-{prod_id}" class="delivery-box">'
+                    f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
+                    f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully. A copy has also been sent to your email.</p>'
+                    f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
+                    f'</div>'
+                    f'</div>'
+                )
 
     all_cards = "\n".join(cards_html)
 
@@ -657,11 +659,12 @@ def verify_and_fulfill(payload: VerifyPaymentPayload):
         raise HTTPException(status_code=400, detail="Invalid payment signature")
 
     delivery_url = record_paid_order(
-        razorpay_order_id=payload.razorpay_order_id,
-        razorpay_payment_id=payload.razorpay_payment_id,
-        product_id=payload.product_id
-    )
-
+            razorpay_order_id=payload.razorpay_order_id,
+            razorpay_payment_id=payload.razorpay_payment_id,
+            product_id=payload.product_id,
+            buyer_email=payload.buyer_email
+        )
+    
     return {
         "success": True,
         "download_url": delivery_url
