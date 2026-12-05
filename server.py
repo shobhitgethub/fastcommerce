@@ -207,7 +207,7 @@ def home():
     featured_html = "".join([
         f"<p><strong>{html.escape(p[0])}</strong> — <strong>₹{p[1]}</strong></p>"
         for p in products
-    ]) or "<p><strong>Featured Product:</strong> Testing Kit — <strong>₹1</strong></p>"
+    ]) or "<p>New digital products are coming soon.</p>"
 
     return f"""
     <!DOCTYPE html>
@@ -684,10 +684,33 @@ def get_store(slug: str):
             ORDER BY id ASC
         """), {"mid": merchant_id}).fetchall()
 
-    if not products:
-        raise HTTPException(status_code=404, detail=f"No products listed in '{slug}' yet.")
-
     safe_store_name = html.escape(store_name)
+
+    if not products:
+        return f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>{safe_store_name} | Coming Soon</title>
+            <style>
+                body {{ font-family: -apple-system, sans-serif; background: #f8fafc; margin: 0; padding: 40px 16px; display: flex; justify-content: center; }}
+                .card {{ background: white; padding: 36px 28px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); max-width: 420px; width: 100%; text-align: center; }}
+                .badge {{ display: inline-block; background: #e0f2fe; color: #0369a1; font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; text-transform: uppercase; }}
+                h1 {{ color: #0f172a; font-size: 22px; margin: 14px 0 8px; }}
+                p {{ color: #64748b; font-size: 14px; line-height: 1.5; margin: 0; }}
+            </style>
+        </head>
+        <body>
+            <div class="card">
+                <span class="badge">Storefront Active</span>
+                <h1>{safe_store_name}</h1>
+                <p>New digital products are being prepared and will be available here soon.</p>
+            </div>
+        </body>
+        </html>
+        """
+
     cards_html = []
 
     for prod_id, prod_title, price in products:
