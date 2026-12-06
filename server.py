@@ -2,6 +2,8 @@ import os
 import json
 import html
 import urllib.request
+import urllib.error
+from urllib.parse import urlparse
 from datetime import timezone, timedelta
 import razorpay
 from fastapi import FastAPI, HTTPException, Request, Header
@@ -18,7 +20,7 @@ key_id = os.getenv("RAZORPAY_KEY_ID", "")
 key_secret = os.getenv("RAZORPAY_KEY_SECRET", "")
 client = razorpay.Client(auth=(key_id, key_secret)) if (key_id and key_secret) else None
 
-app = FastAPI(title="FastCommerce Engine")
+app = FastAPI(title="CodeCraft Digital Store")
 
 
 def seed_default_store():
@@ -27,12 +29,12 @@ def seed_default_store():
         if not row:
             res = conn.execute(
                 text("INSERT INTO merchants (store_name, slug, email, platform_fee_percent) VALUES (:name, :slug, :email, :fee) RETURNING id"),
-                {"name": "CodeCraft Store", "slug": "codecraft", "email": "support@codecraft.io", "fee": 5.0}
+                {"name": "CodeCraft Store", "slug": "codecraft", "email": "support@codecraft.in", "fee": 5.0}
             )
             merchant_id = res.fetchone()[0]
             conn.execute(
                 text("INSERT INTO products (merchant_id, title, price_rupees, delivery_file_url) VALUES (:mid, :title, :price, :url)"),
-                {"mid": merchant_id, "title": "Testing Kit", "price": 1, "url": "https://github.com"}
+                {"mid": merchant_id, "title": "FastAPI + Razorpay + Neon SaaS Boilerplate", "price": 499, "url": "https://github.com/shobhitgithub/FastAPI-Razorpay-Neon-Boilerplate"}
             )
 
 
@@ -77,28 +79,81 @@ class VerifyPaymentPayload(BaseModel):
     razorpay_signature: str
     product_id: int
     buyer_email: str = ""
+    github_username: str = ""
 
 
-def send_delivery_email(to_email: str, product_title: str, delivery_url: str, payment_id: str):
-    """Sends a transactional receipt and download link via Resend HTTP API."""
+def grant_github_repo_access(repo_url: str, github_username: str) -> tuple[bool, str]:
+    """Invites a buyer's GitHub username as a read-only collaborator on a private GitHub repo."""
+    pat = os.getenv("GITHUB_PAT", "").strip()
+    clean_user = github_username.strip().lstrip("@")
+    if not pat or not clean_user:
+        return False, repo_url
+
+    parsed = urlparse(repo_url.strip())
+    if parsed.netloc.lower() != "github.com":
+        return False, repo_url
+
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) < 2:
+        return False, repo_url
+
+    owner, repo = parts[0], parts[1].removesuffix(".git")
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/collaborators/{clean_user}"
+    payload = json.dumps({"permission": "pull"}).encode("utf-8")
+
+    req = urllib.request.Request(
+        api_url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {pat}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": "FastCommerce-Delivery/1.0"
+        },
+        method="PUT"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            if resp.status in (201, 204):
+                return True, f"https://github.com/{owner}/{repo}/invitations"
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        print(f"GitHub collaborator invite HTTP {e.code} for {clean_user} on {owner}/{repo}: {err_body}")
+    except Exception as e:
+        print(f"GitHub collaborator invite error: {e}")
+
+    return False, f"https://github.com/{owner}/{repo}"
+
+
+def send_delivery_email(to_email: str, product_title: str, delivery_url: str, payment_id: str, github_username: str = ""):
+    """Sends a transactional receipt and repository access link via Resend HTTP API."""
     api_key = os.getenv("RESEND_API_KEY", "").strip()
     from_email = os.getenv("FROM_EMAIL", "CodeCraft Store <onboarding@resend.dev>").strip()
     if not api_key or not to_email:
         return
 
+    gh_note = ""
+    if github_username.strip():
+        gh_note = (
+            f"<p style='color:#334155;'>A private GitHub repository collaborator invitation has been sent to "
+            f"<strong>@{html.escape(github_username.strip().lstrip('@'))}</strong>. Accept the invite using the button below to clone or download the files.</p>"
+        )
+
     body = json.dumps({
         "from": from_email,
         "to": [to_email],
-        "subject": f"Your Download Link: {product_title}",
+        "subject": f"Your GitHub Access Link: {product_title}",
         "html": (
             f"<div style='font-family:sans-serif;max-width:560px;margin:0 auto;padding:20px;'>"
             f"<h2 style='color:#0f172a;'>Thank you for your purchase!</h2>"
             f"<p style='color:#334155;'>Your payment (<strong>{html.escape(payment_id)}</strong>) for "
             f"<strong>{html.escape(product_title)}</strong> has been verified.</p>"
+            f"{gh_note}"
             f"<p style='margin:24px 0;'>"
             f"<a href='{html.escape(delivery_url, quote=True)}' "
             f"style='background:#0284c7;color:#ffffff;padding:12px 20px;border-radius:6px;text-decoration:none;font-weight:bold;'>"
-            f"Access Your Digital Product</a></p>"
+            f"Accept GitHub Access & Download</a></p>"
             f"<p style='font-size:12px;color:#64748b;'>If the button does not work, copy this link into your browser:<br>"
             f"{html.escape(delivery_url)}</p>"
             f"</div>"
@@ -121,29 +176,34 @@ def send_delivery_email(to_email: str, product_title: str, delivery_url: str, pa
         print(f"Email delivery warning: {e}")
 
 
-def fetch_buyer_email(razorpay_payment_id: str, fallback_email: str = "") -> str:
-    if fallback_email:
-        return fallback_email.strip()
-    if not client or not razorpay_payment_id:
-        return ""
+def fetch_buyer_details(razorpay_payment_id: str, fallback_email: str = "", fallback_gh: str = "") -> tuple[str, str]:
+    email = fallback_email.strip()
+    gh_user = fallback_gh.strip().lstrip("@")
+    if (email and gh_user) or not client or not razorpay_payment_id:
+        return email, gh_user
     try:
         payment_info = client.payment.fetch(razorpay_payment_id)
-        return (payment_info.get("email") or "").strip()
+        if not email:
+            email = (payment_info.get("email") or "").strip()
+        notes = payment_info.get("notes") or {}
+        if not gh_user:
+            gh_user = (notes.get("github_username") or "").strip().lstrip("@")
     except Exception as e:
-        print(f"Could not fetch buyer email from Razorpay: {e}")
-        return ""
+        print(f"Could not fetch buyer details from Razorpay: {e}")
+    return email, gh_user
 
 
 def record_paid_order(
     razorpay_order_id: str,
     razorpay_payment_id: str,
     product_id: int,
-    buyer_email: str = ""
-) -> str:
-    """Idempotently records a paid order, sends delivery email once, and returns the delivery URL."""
-    should_send_email = False
+    buyer_email: str = "",
+    github_username: str = ""
+) -> tuple[str, bool]:
+    """Idempotently records a paid order, grants GitHub access, sends receipt email once, and returns (url, invite_sent)."""
+    should_fulfill = False
     product_title = ""
-    delivery_url = "https://github.com"
+    raw_delivery_url = "https://github.com"
 
     with engine.begin() as conn:
         row = conn.execute(text("""
@@ -156,7 +216,7 @@ def record_paid_order(
         if not row:
             raise HTTPException(status_code=404, detail="Product not found")
 
-        product_title, price, delivery_url, fee_percent = row
+        product_title, price, raw_delivery_url, fee_percent = row
 
         existing = conn.execute(
             text("SELECT id FROM orders WHERE order_id = :oid"),
@@ -178,14 +238,19 @@ def record_paid_order(
                 "fee": platform_cut,
                 "share": merchant_share
             })
-            should_send_email = True
+            should_fulfill = True
 
-    if should_send_email:
-        recipient = fetch_buyer_email(razorpay_payment_id, buyer_email)
-        if recipient:
-            send_delivery_email(recipient, product_title, delivery_url, razorpay_payment_id)
+    recipient, gh_user = fetch_buyer_details(razorpay_payment_id, buyer_email, github_username)
+    invite_sent = False
+    final_url = raw_delivery_url
 
-    return delivery_url
+    if gh_user and "github.com/" in raw_delivery_url.lower():
+        invite_sent, final_url = grant_github_repo_access(raw_delivery_url, gh_user)
+
+    if should_fulfill and recipient:
+        send_delivery_email(recipient, product_title, final_url, razorpay_payment_id, gh_user)
+
+    return final_url, invite_sent
 
 
 @app.get("/health")
@@ -214,7 +279,7 @@ def home():
     <html>
     <head>
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>FastCommerce | Digital Storefront Platform</title>
+        <title>CodeCraft Digital Store</title>
         <style>
             body {{ font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px; }}
             .container {{ max-width: 640px; margin: 0 auto; background: #fff; padding: 28px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.06); }}
@@ -225,15 +290,15 @@ def home():
     </head>
     <body>
         <div class="container">
-            <h1>FastCommerce Digital Store</h1>
-            <p>Instant digital downloads, software templates, and developer toolkits delivered immediately upon payment verification.</p>
+            <h1>CodeCraft Digital Store</h1>
+            <p>Instant private GitHub repository access for production software boilerplates, data engineering starter kits, and certification study vaults.</p>
             {featured_html}
             <a href="/store/codecraft" class="btn">View Storefront & Buy Now</a>
             <div class="policies">
-                <strong>Contact Us:</strong> support@codecraft.io | Noida, Uttar Pradesh, India<br>
-                <strong>Terms & Conditions:</strong> All digital products are licensed for personal and commercial use upon full payment. Access links are delivered immediately on screen after payment confirmation.<br>
-                <strong>Privacy Policy:</strong> Customer email and payment identifiers are collected strictly for order fulfillment and transaction verification. We do not sell or share personal data.<br>
-                <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of digital downloads, all sales are final and non-refundable once access is granted.
+                <strong>Contact Us:</strong> support@codecraft.in<br>
+                <strong>Terms & Conditions:</strong> All digital products are licensed for single-user personal and commercial use upon full payment. Private GitHub repository access is granted immediately upon payment confirmation.<br>
+                <strong>Privacy Policy:</strong> Customer email, GitHub username, and payment identifiers are collected strictly for order fulfillment and repository access provisioning.<br>
+                <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of private source-code access, all sales are final and non-refundable once repository access is granted.
             </div>
         </div>
     </body>
@@ -270,7 +335,7 @@ def merchant_dashboard():
             f'<input type="number" id="edit-price-{pid}" min="1" value="{price}">'
             f'</div>'
             f'<div class="form-group">'
-            f'<label>Delivery / Download URL</label>'
+            f'<label>Private GitHub Repo URL</label>'
             f'<input type="url" id="edit-url-{pid}" value="{safe_url}">'
             f'</div>'
             f'<div class="btn-row">'
@@ -287,7 +352,7 @@ def merchant_dashboard():
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Platform Merchant Dashboard</title>
+    <title>CodeCraft Merchant Dashboard</title>
     <style>
         body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f8fafc; margin: 0; padding: 24px 16px; }
         .container { max-width: 600px; margin: 0 auto 24px; background: white; padding: 28px; border-radius: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.06); }
@@ -314,7 +379,7 @@ def merchant_dashboard():
 <body>
     <div class="container">
         <h1>Add Product to Store</h1>
-        <p>Publish a new digital product to your live storefront.</p>
+        <p>Publish a private GitHub repository product to your live storefront.</p>
 
         <form id="add-product-form">
             <div class="form-group">
@@ -323,15 +388,15 @@ def merchant_dashboard():
             </div>
             <div class="form-group">
                 <label>Product Title</label>
-                <input type="text" id="add_title" placeholder="e.g. Python Data Engineering Kit" required>
+                <input type="text" id="add_title" placeholder="e.g. Microsoft Fabric DP-600 & DP-700 Vault" required>
             </div>
             <div class="form-group">
                 <label>Price (INR)</label>
                 <input type="number" id="add_price" min="1" placeholder="e.g. 299" required>
             </div>
             <div class="form-group">
-                <label>Delivery / Download URL</label>
-                <input type="url" id="add_url" placeholder="https://drive.google.com/... or https://github.com/..." required>
+                <label>Private GitHub Repository URL</label>
+                <input type="url" id="add_url" placeholder="https://github.com/shobhitgithub/Repo-Name" required>
             </div>
             <div class="form-group">
                 <label>Admin Secret Password</label>
@@ -349,7 +414,7 @@ def merchant_dashboard():
 
     <div class="container">
         <h2>Manage Existing Products</h2>
-        <p>Edit titles, prices, or download links, or delete unused items.</p>
+        <p>Edit titles, prices, or private GitHub repository URLs.</p>
 
         <div class="form-group">
             <label>Admin Secret Password (Required for Save / Delete)</label>
@@ -360,42 +425,6 @@ def merchant_dashboard():
         <div id="manage-error" class="error-box" style="margin-bottom: 16px;"></div>
 
         __EXISTING_PRODUCTS__
-    </div>
-
-    <div class="container">
-        <h2>Create a New Storefront</h2>
-        <p>Set up a separate merchant store and initial product in under 60 seconds.</p>
-
-        <form id="store-form">
-            <div class="form-group">
-                <label>Store Name</label>
-                <input type="text" id="store_name" placeholder="e.g. Acme Tech Tools" required>
-            </div>
-            <div class="form-group">
-                <label>Store URL Slug</label>
-                <input type="text" id="slug" placeholder="e.g. acme-tools" required>
-            </div>
-            <div class="form-group">
-                <label>Merchant Email</label>
-                <input type="email" id="email" placeholder="owner@acme.com" required>
-            </div>
-            <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 20px 0;">
-            <div class="form-group">
-                <label>First Product Name</label>
-                <input type="text" id="prod_title" placeholder="e.g. Python Automation Playbook" required>
-            </div>
-            <div class="form-group">
-                <label>Price (INR)</label>
-                <input type="number" id="prod_price" min="1" placeholder="e.g. 500" required>
-            </div>
-            <button type="submit">Launch Store & Product</button>
-        </form>
-
-        <div id="result" class="result-box">
-            ✅ Store is live! Share your customer checkout link:<br>
-            <a id="store-link" href="#" target="_blank"></a>
-        </div>
-        <div id="store-error" class="error-box"></div>
     </div>
 
     <script>
@@ -495,39 +524,6 @@ def merchant_dashboard():
                 document.getElementById('add_url').value = '';
             } else {
                 errBox.innerText = "❌ " + (data.detail || "Failed to add product.");
-                errBox.style.display = 'block';
-            }
-        };
-
-        document.getElementById('store-form').onsubmit = async function(e) {
-            e.preventDefault();
-            const resBox = document.getElementById('result');
-            const errBox = document.getElementById('store-error');
-            resBox.style.display = 'none';
-            errBox.style.display = 'none';
-
-            const payload = {
-                store_name: document.getElementById('store_name').value,
-                slug: document.getElementById('slug').value,
-                email: document.getElementById('email').value,
-                product_title: document.getElementById('prod_title').value,
-                price: parseInt(document.getElementById('prod_price').value)
-            };
-
-            const res = await fetch('/api/create-store', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-            const data = await res.json();
-
-            if (res.ok && data.store_url) {
-                const link = document.getElementById('store-link');
-                link.href = data.store_url;
-                link.innerText = window.location.origin + data.store_url;
-                resBox.style.display = 'block';
-            } else {
-                errBox.innerText = "❌ " + (data.detail || "Failed to create store.");
                 errBox.style.display = 'block';
             }
         };
@@ -724,13 +720,14 @@ def get_store(slug: str):
             f'<span style="color:#64748b; font-size:12px; text-transform:uppercase;">Store: {safe_store_name}</span>'
             f'<h2 style="margin: 12px 0;">{safe_title}</h2>'
             f'<h1 style="color: #0f172a;">₹{price}</h1>'
-            f'<input type="email" id="buyer-email-{prod_id}" placeholder="Enter your email for download link" required style="width:100%;padding:10px;margin-bottom:10px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;">'
+            f'<input type="email" id="buyer-email-{prod_id}" placeholder="Your email for receipt & link" required style="width:100%;padding:10px;margin-bottom:8px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;">'
+            f'<input type="text" id="buyer-gh-{prod_id}" placeholder="Your GitHub username (for private repo invite)" required style="width:100%;padding:10px;margin-bottom:10px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box;font-size:14px;">'
             f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
-            f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Platform Fee: {fee_percent}% (₹{platform_cut}) | Merchant: ₹{merchant_share}</p>'
+            f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Instant Private GitHub Repo Access · Platform Fee: {fee_percent}% (₹{platform_cut})</p>'
             f'<div id="delivery-{prod_id}" class="delivery-box">'
-            f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 Thank You!</h3>'
-            f'<p style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified successfully. A copy has also been sent to your email.</p>'
-            f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Access Your Product Here</a>'
+            f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 GitHub Access Granted!</h3>'
+            f'<p id="delivery-msg-{prod_id}" style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified and a private repository invitation has been sent to your GitHub account.</p>'
+            f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Accept GitHub Invite & Open Repo</a>'
             f'</div>'
             f'</div>'
         )
@@ -763,23 +760,35 @@ def get_store(slug: str):
             </div>
 
             <div class="policies">
-                <strong>Contact Us:</strong> support@codecraft.io | Noida, Uttar Pradesh, India<br>
-                <strong>Terms & Conditions:</strong> All digital products are licensed for personal and commercial use upon full payment. Access links are delivered immediately on screen after payment confirmation.<br>
-                <strong>Privacy Policy:</strong> Customer email and payment identifiers are collected strictly for order fulfillment and transaction verification. We do not sell or share personal data.<br>
-                <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of digital downloads, all sales are final and non-refundable once access is granted.
+                <strong>Contact Us:</strong> support@codecraft.in<br>
+                <strong>Terms & Conditions:</strong> All digital products are licensed for single-user personal and commercial use upon full payment. Private GitHub repository access is granted immediately upon payment confirmation.<br>
+                <strong>Privacy Policy:</strong> Customer email, GitHub username, and payment identifiers are collected strictly for order fulfillment and repository access provisioning.<br>
+                <strong>Refund & Cancellation Policy:</strong> Due to the instant, irrevocable nature of private source-code access, all sales are final and non-refundable once repository access is granted.
             </div>
         </div>
         <script>
             async function startCheckout(productId, productTitle) {
                 const emailInput = document.getElementById('buyer-email-' + productId);
+                const ghInput = document.getElementById('buyer-gh-' + productId);
                 const buyerEmail = emailInput ? emailInput.value.trim() : "";
+                const githubUser = ghInput ? ghInput.value.trim().replace(/^@+/, '') : "";
+
                 if (!buyerEmail || !buyerEmail.includes('@')) {
-                    alert("Please enter a valid email address to receive your download link.");
+                    alert("Please enter a valid email address for your receipt.");
                     if (emailInput) emailInput.focus();
                     return;
                 }
+                if (!githubUser) {
+                    alert("Please enter your GitHub username so we can grant private repository access.");
+                    if (ghInput) ghInput.focus();
+                    return;
+                }
 
-                const res = await fetch('/api/order/' + productId, { method: 'POST' });
+                const res = await fetch('/api/order/' + productId, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ github_username: githubUser })
+                });
                 const data = await res.json();
 
                 if (!res.ok) {
@@ -806,12 +815,14 @@ def get_store(slug: str):
                                 razorpay_payment_id: response.razorpay_payment_id,
                                 razorpay_signature: response.razorpay_signature,
                                 product_id: productId,
-                                buyer_email: buyerEmail
+                                buyer_email: buyerEmail,
+                                github_username: githubUser
                             })
                         });
                         const result = await verifyRes.json();
                         if (result.success) {
                             emailInput.style.display = 'none';
+                            ghInput.style.display = 'none';
                             document.getElementById('buy-btn-' + productId).style.display = 'none';
                             const deliveryBox = document.getElementById('delivery-' + productId);
                             const dlLink = document.getElementById('download-link-' + productId);
@@ -836,8 +847,12 @@ def get_store(slug: str):
     )
 
 
+class OrderInitPayload(BaseModel):
+    github_username: str = ""
+
+
 @app.post("/api/order/{product_id}")
-def create_dynamic_order(product_id: int):
+def create_dynamic_order(product_id: int, payload: OrderInitPayload = OrderInitPayload()):
     if not client:
         raise HTTPException(status_code=500, detail="Razorpay credentials not configured.")
 
@@ -863,6 +878,7 @@ def create_dynamic_order(product_id: int):
         "receipt": f"rcpt_p_{product_id}",
         "notes": {
             "product_id": str(product_id),
+            "github_username": payload.github_username.strip().lstrip("@"),
             "platform_fee_paise": str(platform_cut),
             "merchant_share_paise": str(merchant_share),
             "store_name": store_name
@@ -891,15 +907,17 @@ def verify_and_fulfill(payload: VerifyPaymentPayload):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid payment signature")
 
-    delivery_url = record_paid_order(
+    delivery_url, invite_sent = record_paid_order(
         razorpay_order_id=payload.razorpay_order_id,
         razorpay_payment_id=payload.razorpay_payment_id,
         product_id=payload.product_id,
-        buyer_email=payload.buyer_email
+        buyer_email=payload.buyer_email,
+        github_username=payload.github_username
     )
 
     return {
         "success": True,
+        "github_invite_sent": invite_sent,
         "download_url": delivery_url
     }
 
@@ -932,13 +950,15 @@ async def razorpay_webhook(
         buyer_email = (payment_entity.get("email") or "").strip()
         notes = payment_entity.get("notes") or {}
         product_id_raw = notes.get("product_id")
+        github_username = (notes.get("github_username") or "").strip()
 
         if razorpay_order_id and razorpay_payment_id and product_id_raw:
             record_paid_order(
                 razorpay_order_id=razorpay_order_id,
                 razorpay_payment_id=razorpay_payment_id,
                 product_id=int(product_id_raw),
-                buyer_email=buyer_email
+                buyer_email=buyer_email,
+                github_username=github_username
             )
 
     return {"status": "ok"}
