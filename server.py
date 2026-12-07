@@ -3,6 +3,7 @@ import json
 import html
 import urllib.request
 import urllib.error
+import xml.etree.ElementTree as ET
 from urllib.parse import urlparse
 from datetime import timezone, timedelta
 import razorpay
@@ -1077,3 +1078,160 @@ def merchant_analytics(slug: str, key: str = ""):
     </body>
     </html>
     """
+
+
+RADAR_FEEDS = [
+    ("r/MicrosoftFabric", "https://www.reddit.com/r/MicrosoftFabric/new/.rss"),
+    ("r/dataengineering", "https://www.reddit.com/r/dataengineering/new/.rss"),
+    ("r/FastAPI", "https://www.reddit.com/r/FastAPI/new/.rss"),
+    ("r/SQLServer", "https://www.reddit.com/r/SQLServer/new/.rss"),
+    ("DEV.to #fastapi", "https://dev.to/feed/tag/fastapi"),
+    ("DEV.to #dataengineering", "https://dev.to/feed/tag/dataengineering"),
+]
+
+RADAR_CATALOG = """
+1. Microsoft Fabric DP-600 & DP-700 Exam Cheat-Sheet Vault (₹299) - Fabric certification prep, DirectLake, T-SQL Warehouse, PySpark V-Order, KQL.
+2. FastAPI + Razorpay + Neon SaaS Boilerplate (₹499) - Selling digital products/SaaS with FastAPI, Razorpay webhooks, and automated GitHub repo delivery.
+3. Production Python + SQL Server ETL Starter Kit (₹399) - SQLAlchemy/pyodbc pooling, retry decorators, SHA-256 hash-diff, and T-SQL MERGE upserts.
+4. AI Automation & Python Workflow Swipe File (₹199) - T-SQL/Python LLM prompts, structured JSON classifiers, and n8n automation blueprints.
+"""
+
+
+def _fetch_recent_feed_posts(limit_per_feed: int = 3) -> list[dict]:
+    posts = []
+    for source_name, feed_url in RADAR_FEEDS:
+        req = urllib.request.Request(feed_url, headers={"User-Agent": "CodeCraft-BuyerRadar/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                root = ET.fromstring(resp.read())
+            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            for entry in root.findall("atom:entry", ns)[:limit_per_feed]:
+                title = (entry.findtext("atom:title", default="", namespaces=ns) or "").strip()
+                link_el = entry.find("atom:link", ns)
+                link = link_el.attrib.get("href", "") if link_el is not None else ""
+                body = (entry.findtext("atom:content", default="", namespaces=ns) or "")[:600]
+                if link:
+                    posts.append({"source": source_name, "title": title, "url": link, "snippet": body})
+            for item in root.findall("./channel/item")[:limit_per_feed]:
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                body = (item.findtext("description") or "")[:600]
+                if link:
+                    posts.append({"source": source_name, "title": title, "url": link, "snippet": body})
+        except Exception:
+            continue
+    return posts
+
+
+def _score_post_with_llm(post: dict, store_url: str) -> dict:
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    if not api_key:
+        return {
+            "score": 5,
+            "matched_product": "Set LLM_API_KEY in Render for AI scoring",
+            "reason": "Showing raw feed match because LLM_API_KEY is not configured.",
+            "draft_reply": f"Here is a clean pattern you can adapt for this workflow. If you want the complete production starter kit, check out {store_url}"
+        }
+
+    base_url = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
+    model = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip()
+
+    system_prompt = (
+        f"Evaluate if the author of this post is a strong buyer lead for:\n{RADAR_CATALOG}\n"
+        f"Return strict JSON with keys: 'score' (int 0-10), 'matched_product' (string), "
+        f"'reason' (1 short sentence), and 'draft_reply' (a helpful 3-4 sentence technical answer solving their issue first, "
+        f"naturally mentioning the matching kit at {store_url})."
+    )
+    payload = json.dumps({
+        "model": model,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Title: {post['title']}\nBody: {post['snippet']}"}
+        ],
+        "temperature": 0.2
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=payload,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return json.loads(data["choices"][0]["message"]["content"])
+    except Exception as exc:
+        return {"score": 0, "matched_product": "Error", "reason": str(exc), "draft_reply": ""}
+
+
+@app.get("/radar", response_class=HTMLResponse)
+def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
+    expected_admin = os.getenv("ADMIN_SECRET", "").strip()
+    if expected_admin and key.strip() != expected_admin:
+        raise HTTPException(status_code=403, detail="Unauthorized. Open /radar?key=YOUR_ADMIN_SECRET")
+
+    store_url = f"{str(request.base_url).rstrip('/')}/store/codecraft"
+    leads_html = "<p style='color:#64748b;'>Click <strong>Scan Live Feeds Now</strong> to find global buyer leads across Reddit & DEV.to.</p>"
+
+    if scan == 1:
+        posts = _fetch_recent_feed_posts(limit_per_feed=3)
+        cards = []
+        for idx, p in enumerate(posts):
+            res = _score_post_with_llm(p, store_url)
+            score = int(res.get("score", 0))
+            if score < 6:
+                continue
+            safe_title = html.escape(p["title"])
+            safe_src = html.escape(p["source"])
+            safe_url = html.escape(p["url"], quote=True)
+            safe_prod = html.escape(str(res.get("matched_product", "")))
+            safe_reason = html.escape(str(res.get("reason", "")))
+            safe_reply = html.escape(str(res.get("draft_reply", "")))
+            cards.append(
+                f"<div class='lead-card'>"
+                f"<div class='meta'><span class='badge'>Score {score}/10</span> · <strong>{safe_src}</strong> · {safe_prod}</div>"
+                f"<h3><a href='{safe_url}' target='_blank'>{safe_title}</a></h3>"
+                f"<p class='reason'>{safe_reason}</p>"
+                f"<textarea id='reply-{idx}' rows='4'>{safe_reply}</textarea>"
+                f"<div class='actions'>"
+                f"<button onclick=\"navigator.clipboard.writeText(document.getElementById('reply-{idx}').value); this.innerText='Copied!';\">Copy Reply</button>"
+                f"<a class='open-btn' href='{safe_url}' target='_blank'>Open Thread →</a>"
+                f"</div></div>"
+            )
+        leads_html = "\n".join(cards) or "<p style='color:#64748b;'>No high-intent leads (score ≥ 6) in the latest batch. Try again in 30 minutes.</p>"
+
+    safe_key = html.escape(key, quote=True)
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>CodeCraft Global Buyer Radar</title>
+    <style>
+        body {{ font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 20px; }}
+        .wrap {{ max-width: 760px; margin: 0 auto; }}
+        .top {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }}
+        .scan-btn {{ background: #0284c7; color: #fff; text-decoration: none; padding: 12px 18px; border-radius: 8px; font-weight: 600; }}
+        .lead-card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 18px; margin-bottom: 16px; }}
+        .meta {{ font-size: 12px; color: #475569; margin-bottom: 6px; }}
+        .badge {{ background: #dcfce7; color: #166534; font-weight: 700; padding: 2px 8px; border-radius: 999px; }}
+        h3 {{ margin: 6px 0; font-size: 16px; }}
+        h3 a {{ color: #0f172a; text-decoration: none; }}
+        .reason {{ font-size: 13px; color: #64748b; margin: 4px 0 10px; }}
+        textarea {{ width: 100%; padding: 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-family: inherit; font-size: 13px; box-sizing: border-box; }}
+        .actions {{ display: flex; gap: 10px; margin-top: 10px; }}
+        button, .open-btn {{ background: #0f172a; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }}
+        .open-btn {{ background: #0284c7; }}
+    </style>
+</head>
+<body>
+    <div class="wrap">
+        <div class="top">
+            <h1 style="margin:0;font-size:22px;">🎯 Global Buyer Radar</h1>
+            <a class="scan-btn" href="/radar?key={safe_key}&scan=1">Scan Live Feeds Now</a>
+        </div>
+        {leads_html}
+    </div>
+</body>
+</html>"""
