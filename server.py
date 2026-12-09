@@ -1081,12 +1081,14 @@ def merchant_analytics(slug: str, key: str = ""):
 
 
 RADAR_FEEDS = [
-    ("r/MicrosoftFabric", "https://www.reddit.com/r/MicrosoftFabric/new/.rss"),
-    ("r/dataengineering", "https://www.reddit.com/r/dataengineering/new/.rss"),
-    ("r/FastAPI", "https://www.reddit.com/r/FastAPI/new/.rss"),
-    ("r/SQLServer", "https://www.reddit.com/r/SQLServer/new/.rss"),
+    ("Reddit Search: Fabric DP-600/700", "https://www.reddit.com/search.rss?q=DP-600+OR+DP-700+OR+Microsoft+Fabric&sort=new"),
+    ("Reddit Search: FastAPI Razorpay", "https://www.reddit.com/search.rss?q=FastAPI+Razorpay+OR+FastAPI+SaaS&sort=new"),
+    ("Reddit Search: Python SQL Server ETL", "https://www.reddit.com/search.rss?q=Python+SQL+Server+MERGE+OR+pyodbc+ETL&sort=new"),
     ("DEV.to #fastapi", "https://dev.to/feed/tag/fastapi"),
+    ("DEV.to #python", "https://dev.to/feed/tag/python"),
     ("DEV.to #dataengineering", "https://dev.to/feed/tag/dataengineering"),
+    ("StackOverflow: microsoft-fabric", "https://stackoverflow.com/feeds/tag?tagnames=microsoft-fabric&sort=newest"),
+    ("StackOverflow: fastapi", "https://stackoverflow.com/feeds/tag?tagnames=fastapi&sort=newest"),
 ]
 
 RADAR_CATALOG = """
@@ -1097,10 +1099,14 @@ RADAR_CATALOG = """
 """
 
 
-def _fetch_recent_feed_posts(limit_per_feed: int = 3) -> list[dict]:
+def _fetch_recent_feed_posts(limit_per_feed: int = 3) -> tuple[list[dict], list[str]]:
     posts = []
+    feed_errors = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; CodeCraftResearchBot/1.0; +https://fastcommerce-be27.onrender.com)"
+    }
     for source_name, feed_url in RADAR_FEEDS:
-        req = urllib.request.Request(feed_url, headers={"User-Agent": "CodeCraft-BuyerRadar/1.0"})
+        req = urllib.request.Request(feed_url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 root = ET.fromstring(resp.read())
@@ -1109,7 +1115,11 @@ def _fetch_recent_feed_posts(limit_per_feed: int = 3) -> list[dict]:
                 title = (entry.findtext("atom:title", default="", namespaces=ns) or "").strip()
                 link_el = entry.find("atom:link", ns)
                 link = link_el.attrib.get("href", "") if link_el is not None else ""
-                body = (entry.findtext("atom:content", default="", namespaces=ns) or "")[:600]
+                body = (
+                    entry.findtext("atom:content", default="", namespaces=ns)
+                    or entry.findtext("atom:summary", default="", namespaces=ns)
+                    or ""
+                )[:600]
                 if link:
                     posts.append({"source": source_name, "title": title, "url": link, "snippet": body})
             for item in root.findall("./channel/item")[:limit_per_feed]:
@@ -1118,9 +1128,9 @@ def _fetch_recent_feed_posts(limit_per_feed: int = 3) -> list[dict]:
                 body = (item.findtext("description") or "")[:600]
                 if link:
                     posts.append({"source": source_name, "title": title, "url": link, "snippet": body})
-        except Exception:
-            continue
-    return posts
+        except Exception as exc:
+            feed_errors.append(f"{source_name}: {exc}")
+    return posts, feed_errors
 
 
 def _score_post_with_llm(post: dict, store_url: str) -> dict:
@@ -1129,41 +1139,47 @@ def _score_post_with_llm(post: dict, store_url: str) -> dict:
         return {
             "score": 5,
             "matched_product": "Set LLM_API_KEY in Render for AI scoring",
-            "reason": "Showing raw feed match because LLM_API_KEY is not configured.",
+            "reason": "Showing raw keyword match because LLM_API_KEY is not configured.",
             "draft_reply": f"Here is a clean pattern you can adapt for this workflow. If you want the complete production starter kit, check out {store_url}"
         }
 
     base_url = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
-    model = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip()
+    configured_model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
+    models_to_try = [configured_model] if configured_model == "gemini-2.5-flash" else [configured_model, "gemini-2.5-flash"]
 
     system_prompt = (
-        f"Evaluate if the author of this post is a strong buyer lead for:\n{RADAR_CATALOG}\n"
-        f"Return strict JSON with keys: 'score' (int 0-10), 'matched_product' (string), "
-        f"'reason' (1 short sentence), and 'draft_reply' (a helpful 3-4 sentence technical answer solving their issue first, "
+        f"Evaluate if the author of this post is a potential buyer or learner who would benefit from:\n{RADAR_CATALOG}\n"
+        f"Return strict JSON with keys: 'score' (int 0-10, give 5-7 for relevant technical questions and 8-10 for active exam prep or build requests), "
+        f"'matched_product' (string), 'reason' (1 short sentence), and 'draft_reply' (a genuinely helpful 3-4 sentence technical answer solving their issue first, "
         f"naturally mentioning the matching kit at {store_url})."
     )
-    payload = json.dumps({
-        "model": model,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Title: {post['title']}\nBody: {post['snippet']}"}
-        ],
-        "temperature": 0.2
-    }).encode("utf-8")
 
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=payload,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return json.loads(data["choices"][0]["message"]["content"])
-    except Exception as exc:
-        return {"score": 0, "matched_product": "Error", "reason": str(exc), "draft_reply": ""}
+    last_err = ""
+    for model in models_to_try:
+        payload = json.dumps({
+            "model": model,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Title: {post['title']}\nBody: {post['snippet']}"}
+            ],
+            "temperature": 0.2
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=payload,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return json.loads(data["choices"][0]["message"]["content"])
+        except Exception as exc:
+            last_err = str(exc)
+
+    return {"score": -1, "matched_product": "LLM Error", "reason": last_err, "draft_reply": ""}
 
 
 @app.get("/radar", response_class=HTMLResponse)
@@ -1173,15 +1189,20 @@ def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
         raise HTTPException(status_code=403, detail="Unauthorized. Open /radar?key=YOUR_ADMIN_SECRET")
 
     store_url = f"{str(request.base_url).rstrip('/')}/store/codecraft"
-    leads_html = "<p style='color:#64748b;'>Click <strong>Scan Live Feeds Now</strong> to find global buyer leads across Reddit & DEV.to.</p>"
+    leads_html = "<p style='color:#64748b;'>Click <strong>Scan Live Feeds Now</strong> to find global buyer leads across Reddit, DEV.to & Stack Overflow.</p>"
 
     if scan == 1:
-        posts = _fetch_recent_feed_posts(limit_per_feed=3)
+        posts, feed_errors = _fetch_recent_feed_posts(limit_per_feed=3)
         cards = []
+        llm_errors = []
+
         for idx, p in enumerate(posts):
             res = _score_post_with_llm(p, store_url)
             score = int(res.get("score", 0))
-            if score < 6:
+            if score == -1:
+                llm_errors.append(res.get("reason", "Unknown LLM error"))
+                continue
+            if score < 4:
                 continue
             safe_title = html.escape(p["title"])
             safe_src = html.escape(p["source"])
@@ -1200,7 +1221,14 @@ def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
                 f"<a class='open-btn' href='{safe_url}' target='_blank'>Open Thread →</a>"
                 f"</div></div>"
             )
-        leads_html = "\n".join(cards) or "<p style='color:#64748b;'>No high-intent leads (score ≥ 6) in the latest batch. Try again in 30 minutes.</p>"
+
+        status_line = f"<p style='font-size:13px;color:#475569;margin-bottom:14px;'>Scanned <strong>{len(posts)}</strong> targeted posts · Found <strong>{len(cards)}</strong> leads (score ≥ 4).</p>"
+        if llm_errors:
+            status_line += f"<p style='font-size:12px;color:#b91c1c;background:#fef2f2;padding:10px;border-radius:6px;'>LLM API Warning: {html.escape(llm_errors[0])}</p>"
+        if feed_errors:
+            status_line += f"<p style='font-size:12px;color:#92400e;background:#fffbeb;padding:10px;border-radius:6px;'>Feed Note: {html.escape('; '.join(feed_errors[:2]))}</p>"
+
+        leads_html = status_line + ("\n".join(cards) or "<p style='color:#64748b;'>No posts scored ≥ 4 in this batch.</p>")
 
     safe_key = html.escape(key, quote=True)
     return f"""<!DOCTYPE html>
