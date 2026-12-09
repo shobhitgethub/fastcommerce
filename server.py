@@ -1309,7 +1309,17 @@ def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
 
         status_line = f"<p style='font-size:13px;color:#475569;margin-bottom:14px;'>Scanned <strong>{len(posts)}</strong> posts in 1 batch · Found <strong>{len(cards)}</strong> high-intent leads (score ≥ 7).</p>"
         if llm_warning:
-            status_line += f"<p style='font-size:12px;color:#b91c1c;background:#fef2f2;padding:10px;border-radius:6px;'>LLM API Warning: {html.escape(llm_warning)}</p>"
+            is_info_fallback = llm_warning.startswith("Scored via fallback model") or llm_warning.startswith("Scored via Groq fallback")
+            if is_info_fallback:
+                status_line += (
+                    f"<p style='font-size:12px;color:#0369a1;background:#f0f9ff;border:1px solid #bae6fd;"
+                    f"padding:10px;border-radius:6px;'>Info: {html.escape(llm_warning)}</p>"
+                )
+            else:
+                status_line += (
+                    f"<p style='font-size:12px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;"
+                    f"padding:10px;border-radius:6px;'>LLM API Warning: {html.escape(llm_warning)}</p>"
+                )
         if feed_errors:
             status_line += f"<p style='font-size:12px;color:#92400e;background:#fffbeb;padding:10px;border-radius:6px;'>Feed Note: {html.escape('; '.join(feed_errors[:2]))}</p>"
 
