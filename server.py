@@ -1203,8 +1203,8 @@ def _batch_score_posts_with_llm(posts: list[dict], store_url: str) -> tuple[dict
         f"Only score 7-10 if the author is actively preparing for DP-600/DP-700, building a SaaS/payment workflow, designing SQL Server ETL pipelines, or automating Python/LLM workflows.\n\n"
         f"Posts:\n{numbered_posts}\n\n"
         f"Return a JSON object with a single key 'results', containing a list of objects for posts scoring >= 7. "
-        f"Each object must have: 'index' (int), 'score' (int 7-10), 'matched_product' (string), 'reason' (1 short sentence), "
-        f"and 'draft_reply' (a helpful 3-4 sentence technical answer solving their exact problem first, naturally mentioning the matching kit at {store_url})."
+        f"Each object MUST have non-empty values for: 'index' (int), 'score' (int 7-10), 'matched_product' (string), 'reason' (1 short sentence), "
+        f"and 'draft_reply' (a direct, self-contained 3-4 sentence technical answer solving their exact problem first in a neutral peer tone suitable for Stack Overflow or DEV.to—no sales hype—ending with a brief, optional reference to the matching starter kit/vault at {store_url})."
     )
 
     configured_model = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip()
@@ -1226,7 +1226,6 @@ def _batch_score_posts_with_llm(posts: list[dict], store_url: str) -> tuple[dict
                 "generationConfig": gen_config
             }).encode("utf-8")
 
-            # Retry once on transient 503 high-demand spikes
             for attempt in range(2):
                 req = urllib.request.Request(
                     url,
@@ -1242,7 +1241,8 @@ def _batch_score_posts_with_llm(posts: list[dict], store_url: str) -> tuple[dict
                         scored_map = {}
                         for item in parsed.get("results", []):
                             idx = int(item.get("index", -1))
-                            if 0 <= idx < len(posts):
+                            reply_text = str(item.get("draft_reply") or "").strip()
+                            if 0 <= idx < len(posts) and reply_text:
                                 scored_map[idx] = item
                         note = f"Scored via fallback model ({model})." if model != candidates[0] else ""
                         return scored_map, note
@@ -1257,13 +1257,13 @@ def _batch_score_posts_with_llm(posts: list[dict], store_url: str) -> tuple[dict
                     last_err = f"{model}: {exc}"
                     break
 
-    # Optional secondary fallback to Groq if GROQ_API_KEY is configured
     groq_results, groq_err = _call_groq_batch(prompt)
     if groq_results:
         scored_map = {}
         for item in groq_results:
             idx = int(item.get("index", -1))
-            if 0 <= idx < len(posts):
+            reply_text = str(item.get("draft_reply") or "").strip()
+            if 0 <= idx < len(posts) and reply_text:
                 scored_map[idx] = item
         return scored_map, "Scored via Groq fallback."
 
@@ -1286,7 +1286,8 @@ def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
 
         for idx, res in sorted(scored_map.items(), key=lambda kv: int(kv[1].get("score", 0)), reverse=True):
             score = int(res.get("score", 0))
-            if score < 7:
+            safe_reply = html.escape(str(res.get("draft_reply") or "").strip())
+            if score < 7 or not safe_reply:
                 continue
             p = posts[idx]
             safe_title = html.escape(p["title"])
@@ -1294,7 +1295,6 @@ def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
             safe_url = html.escape(p["url"], quote=True)
             safe_prod = html.escape(str(res.get("matched_product", "")))
             safe_reason = html.escape(str(res.get("reason", "")))
-            safe_reply = html.escape(str(res.get("draft_reply", "")))
             cards.append(
                 f"<div class='lead-card'>"
                 f"<div class='meta'><span class='badge'>Score {score}/10</span> · <strong>{safe_src}</strong> · {safe_prod}</div>"
