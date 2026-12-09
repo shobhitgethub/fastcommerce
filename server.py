@@ -1159,12 +1159,39 @@ def _fetch_recent_feed_posts() -> tuple[list[dict], list[str]]:
     return posts, feed_errors
 
 
+import time as _time
+
+
+def _call_groq_batch(prompt: str) -> tuple[list[dict], str]:
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not groq_key:
+        return [], ""
+    payload = json.dumps({
+        "model": "llama-3.1-8b-instant",
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=payload,
+        headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            parsed = json.loads(data["choices"][0]["message"]["content"])
+            return parsed.get("results", []), ""
+    except Exception as exc:
+        return [], f"Groq fallback failed: {exc}"
+
+
 def _batch_score_posts_with_llm(posts: list[dict], store_url: str) -> tuple[dict[int, dict], str]:
     api_key = os.getenv("LLM_API_KEY", "").strip()
-    if not api_key or not posts:
-        return {}, "LLM_API_KEY is not set."
+    if not posts:
+        return {}, ""
 
-    model = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
     numbered_posts = "\n".join([
         f"[{i}] ({p['source']}) Title: {p['title']} | Snippet: {p['snippet']}"
         for i, p in enumerate(posts)
@@ -1180,37 +1207,67 @@ def _batch_score_posts_with_llm(posts: list[dict], store_url: str) -> tuple[dict
         f"and 'draft_reply' (a helpful 3-4 sentence technical answer solving their exact problem first, naturally mentioning the matching kit at {store_url})."
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    payload = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "responseMimeType": "application/json"
-        }
-    }).encode("utf-8")
+    configured_model = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip()
+    candidates = []
+    for m in [configured_model, "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]:
+        if m and m not in candidates:
+            candidates.append(m)
 
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(raw_text)
-            scored_map = {}
-            for item in parsed.get("results", []):
-                idx = int(item.get("index", -1))
-                if 0 <= idx < len(posts):
-                    scored_map[idx] = item
-            return scored_map, ""
-    except urllib.error.HTTPError as exc:
-        err_detail = exc.read().decode("utf-8", errors="ignore")[:180]
-        return {}, f"HTTP {exc.code} ({model}): {err_detail}"
-    except Exception as exc:
-        return {}, f"{model}: {exc}"
+    last_err = "LLM_API_KEY is not set."
+    if api_key:
+        for model in candidates:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            gen_config: dict = {"responseMimeType": "application/json"}
+            if "3.8" in model or "4-" in model:
+                gen_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+
+            payload = json.dumps({
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": gen_config
+            }).encode("utf-8")
+
+            # Retry once on transient 503 high-demand spikes
+            for attempt in range(2):
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST"
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=25) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+                        parsed = json.loads(raw_text)
+                        scored_map = {}
+                        for item in parsed.get("results", []):
+                            idx = int(item.get("index", -1))
+                            if 0 <= idx < len(posts):
+                                scored_map[idx] = item
+                        note = f"Scored via fallback model ({model})." if model != candidates[0] else ""
+                        return scored_map, note
+                except urllib.error.HTTPError as exc:
+                    err_detail = exc.read().decode("utf-8", errors="ignore")[:160]
+                    last_err = f"HTTP {exc.code} ({model}): {err_detail}"
+                    if exc.code == 503 and attempt == 0:
+                        _time.sleep(2)
+                        continue
+                    break
+                except Exception as exc:
+                    last_err = f"{model}: {exc}"
+                    break
+
+    # Optional secondary fallback to Groq if GROQ_API_KEY is configured
+    groq_results, groq_err = _call_groq_batch(prompt)
+    if groq_results:
+        scored_map = {}
+        for item in groq_results:
+            idx = int(item.get("index", -1))
+            if 0 <= idx < len(posts):
+                scored_map[idx] = item
+        return scored_map, "Scored via Groq fallback."
+
+    return {}, groq_err or last_err
 
 
 @app.get("/radar", response_class=HTMLResponse)
