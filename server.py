@@ -1,6 +1,7 @@
 import os
 import json
 import html
+import gzip
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
@@ -1085,9 +1086,6 @@ RADAR_FEEDS = [
     ("DEV.to #python", "https://dev.to/feed/tag/python"),
     ("DEV.to #dataengineering", "https://dev.to/feed/tag/dataengineering"),
     ("DEV.to #azure", "https://dev.to/feed/tag/azure"),
-    ("StackOverflow: microsoft-fabric", "https://stackoverflow.com/feeds/tag?tagnames=microsoft-fabric&sort=newest"),
-    ("StackOverflow: fastapi", "https://stackoverflow.com/feeds/tag?tagnames=fastapi&sort=newest"),
-    ("StackOverflow: sql-server", "https://stackoverflow.com/feeds/tag?tagnames=sql-server&sort=newest"),
 ]
 
 RADAR_CATALOG = """
@@ -1103,23 +1101,12 @@ def _fetch_recent_feed_posts(limit_per_feed: int = 2) -> tuple[list[dict], list[
     feed_errors = []
     headers = {"User-Agent": "CodeCraft-BuyerRadar/1.0"}
 
+    # 1. DEV.to RSS feeds
     for source_name, feed_url in RADAR_FEEDS:
         req = urllib.request.Request(feed_url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 root = ET.fromstring(resp.read())
-            ns = {"atom": "http://www.w3.org/2005/Atom"}
-            for entry in root.findall("atom:entry", ns)[:limit_per_feed]:
-                title = (entry.findtext("atom:title", default="", namespaces=ns) or "").strip()
-                link_el = entry.find("atom:link", ns)
-                link = link_el.attrib.get("href", "") if link_el is not None else ""
-                body = (
-                    entry.findtext("atom:content", default="", namespaces=ns)
-                    or entry.findtext("atom:summary", default="", namespaces=ns)
-                    or ""
-                )[:600]
-                if link:
-                    posts.append({"source": source_name, "title": title, "url": link, "snippet": body})
             for item in root.findall("./channel/item")[:limit_per_feed]:
                 title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
@@ -1129,8 +1116,32 @@ def _fetch_recent_feed_posts(limit_per_feed: int = 2) -> tuple[list[dict], list[
         except Exception as exc:
             feed_errors.append(f"{source_name}: {exc}")
 
+    # 2. Stack Exchange JSON API (never blocked like XML RSS)
+    for tag in ["microsoft-fabric", "fastapi", "sql-server"]:
+        se_url = f"https://api.stackexchange.com/2.3/questions?order=desc&sort=creation&tagged={tag}&site=stackoverflow&pagesize=2"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(se_url, headers=headers), timeout=10) as resp:
+                raw_bytes = resp.read()
+                if resp.info().get("Content-Encoding") == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
+                    raw_bytes = gzip.decompress(raw_bytes)
+                se_data = json.loads(raw_bytes.decode("utf-8"))
+            for q in se_data.get("items", []):
+                title = html.unescape(q.get("title") or "").strip()
+                link = (q.get("link") or "").strip()
+                tags_str = ", ".join(q.get("tags") or [])
+                if link and title:
+                    posts.append({
+                        "source": f"StackOverflow [{tag}]",
+                        "title": title,
+                        "url": link,
+                        "snippet": f"Tags: {tags_str}"
+                    })
+        except Exception as exc:
+            feed_errors.append(f"StackOverflow [{tag}]: {exc}")
+
+    # 3. Hacker News Algolia API
     try:
-        hn_url = "https://hn.algolia.com/api/v1/search_by_date?query=FastAPI+OR+Fabric+OR+ETL&tags=(story,ask_hn)&hitsPerPage=4"
+        hn_url = "https://hn.algolia.com/api/v1/search_by_date?query=FastAPI+OR+Fabric+OR+ETL&tags=(story,ask_hn)&hitsPerPage=3"
         with urllib.request.urlopen(urllib.request.Request(hn_url, headers=headers), timeout=10) as resp:
             hn_data = json.loads(resp.read().decode("utf-8"))
         for hit in hn_data.get("hits", []):
@@ -1160,9 +1171,9 @@ def _score_post_with_llm(post: dict, store_url: str) -> dict:
             "draft_reply": f"Here is a clean pattern you can adapt for this workflow. If you want the complete production starter kit, check out {store_url}"
         }
 
-    configured_model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
+    configured_model = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip()
     models_to_try = []
-    for m in [configured_model, "gemini-2.5-flash", "gemini-2.0-flash"]:
+    for m in [configured_model, "gemini-3.8-flash"]:
         if m and m not in models_to_try:
             models_to_try.append(m)
 
