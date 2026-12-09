@@ -1081,14 +1081,13 @@ def merchant_analytics(slug: str, key: str = ""):
 
 
 RADAR_FEEDS = [
-    ("Reddit Search: Fabric DP-600/700", "https://www.reddit.com/search.rss?q=DP-600+OR+DP-700+OR+Microsoft+Fabric&sort=new"),
-    ("Reddit Search: FastAPI Razorpay", "https://www.reddit.com/search.rss?q=FastAPI+Razorpay+OR+FastAPI+SaaS&sort=new"),
-    ("Reddit Search: Python SQL Server ETL", "https://www.reddit.com/search.rss?q=Python+SQL+Server+MERGE+OR+pyodbc+ETL&sort=new"),
     ("DEV.to #fastapi", "https://dev.to/feed/tag/fastapi"),
     ("DEV.to #python", "https://dev.to/feed/tag/python"),
     ("DEV.to #dataengineering", "https://dev.to/feed/tag/dataengineering"),
+    ("DEV.to #azure", "https://dev.to/feed/tag/azure"),
     ("StackOverflow: microsoft-fabric", "https://stackoverflow.com/feeds/tag?tagnames=microsoft-fabric&sort=newest"),
     ("StackOverflow: fastapi", "https://stackoverflow.com/feeds/tag?tagnames=fastapi&sort=newest"),
+    ("StackOverflow: sql-server", "https://stackoverflow.com/feeds/tag?tagnames=sql-server&sort=newest"),
 ]
 
 RADAR_CATALOG = """
@@ -1099,12 +1098,11 @@ RADAR_CATALOG = """
 """
 
 
-def _fetch_recent_feed_posts(limit_per_feed: int = 3) -> tuple[list[dict], list[str]]:
+def _fetch_recent_feed_posts(limit_per_feed: int = 2) -> tuple[list[dict], list[str]]:
     posts = []
     feed_errors = []
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; CodeCraftResearchBot/1.0; +https://fastcommerce-be27.onrender.com)"
-    }
+    headers = {"User-Agent": "CodeCraft-BuyerRadar/1.0"}
+
     for source_name, feed_url in RADAR_FEEDS:
         req = urllib.request.Request(feed_url, headers=headers)
         try:
@@ -1130,6 +1128,25 @@ def _fetch_recent_feed_posts(limit_per_feed: int = 3) -> tuple[list[dict], list[
                     posts.append({"source": source_name, "title": title, "url": link, "snippet": body})
         except Exception as exc:
             feed_errors.append(f"{source_name}: {exc}")
+
+    try:
+        hn_url = "https://hn.algolia.com/api/v1/search_by_date?query=FastAPI+OR+Fabric+OR+ETL&tags=(story,ask_hn)&hitsPerPage=4"
+        with urllib.request.urlopen(urllib.request.Request(hn_url, headers=headers), timeout=10) as resp:
+            hn_data = json.loads(resp.read().decode("utf-8"))
+        for hit in hn_data.get("hits", []):
+            obj_id = hit.get("objectID", "")
+            title = (hit.get("title") or "").strip()
+            body = (hit.get("story_text") or "")[:600]
+            if obj_id and title:
+                posts.append({
+                    "source": "Hacker News",
+                    "title": title,
+                    "url": f"https://news.ycombinator.com/item?id={obj_id}",
+                    "snippet": body
+                })
+    except Exception as exc:
+        feed_errors.append(f"Hacker News: {exc}")
+
     return posts, feed_errors
 
 
@@ -1143,41 +1160,48 @@ def _score_post_with_llm(post: dict, store_url: str) -> dict:
             "draft_reply": f"Here is a clean pattern you can adapt for this workflow. If you want the complete production starter kit, check out {store_url}"
         }
 
-    base_url = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
     configured_model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
-    models_to_try = [configured_model] if configured_model == "gemini-2.5-flash" else [configured_model, "gemini-2.5-flash"]
+    models_to_try = []
+    for m in [configured_model, "gemini-2.5-flash", "gemini-2.0-flash"]:
+        if m and m not in models_to_try:
+            models_to_try.append(m)
 
-    system_prompt = (
-        f"Evaluate if the author of this post is a potential buyer or learner who would benefit from:\n{RADAR_CATALOG}\n"
-        f"Return strict JSON with keys: 'score' (int 0-10, give 5-7 for relevant technical questions and 8-10 for active exam prep or build requests), "
+    prompt = (
+        f"Evaluate if the author of this developer post is a potential buyer or learner who would benefit from:\n{RADAR_CATALOG}\n\n"
+        f"Post Title: {post['title']}\n"
+        f"Post Snippet: {post['snippet']}\n\n"
+        f"Return strict JSON with keys: 'score' (integer 0-10, give 5-7 for relevant technical questions and 8-10 for active exam prep or build requests), "
         f"'matched_product' (string), 'reason' (1 short sentence), and 'draft_reply' (a genuinely helpful 3-4 sentence technical answer solving their issue first, "
         f"naturally mentioning the matching kit at {store_url})."
     )
 
     last_err = ""
     for model in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         payload = json.dumps({
-            "model": model,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Title: {post['title']}\nBody: {post['snippet']}"}
-            ],
-            "temperature": 0.2
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "responseMimeType": "application/json"
+            }
         }).encode("utf-8")
 
         req = urllib.request.Request(
-            f"{base_url}/chat/completions",
+            url,
             data=payload,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers={"Content-Type": "application/json"},
             method="POST"
         )
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                return json.loads(data["choices"][0]["message"]["content"])
+                raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+                return json.loads(raw_text)
+        except urllib.error.HTTPError as exc:
+            err_detail = exc.read().decode("utf-8", errors="ignore")[:180]
+            last_err = f"HTTP {exc.code} ({model}): {err_detail}"
         except Exception as exc:
-            last_err = str(exc)
+            last_err = f"{model}: {exc}"
 
     return {"score": -1, "matched_product": "LLM Error", "reason": last_err, "draft_reply": ""}
 
@@ -1189,10 +1213,10 @@ def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
         raise HTTPException(status_code=403, detail="Unauthorized. Open /radar?key=YOUR_ADMIN_SECRET")
 
     store_url = f"{str(request.base_url).rstrip('/')}/store/codecraft"
-    leads_html = "<p style='color:#64748b;'>Click <strong>Scan Live Feeds Now</strong> to find global buyer leads across Reddit, DEV.to & Stack Overflow.</p>"
+    leads_html = "<p style='color:#64748b;'>Click <strong>Scan Live Feeds Now</strong> to find global buyer leads across DEV.to, Stack Overflow & Hacker News.</p>"
 
     if scan == 1:
-        posts, feed_errors = _fetch_recent_feed_posts(limit_per_feed=3)
+        posts, feed_errors = _fetch_recent_feed_posts(limit_per_feed=2)
         cards = []
         llm_errors = []
 
