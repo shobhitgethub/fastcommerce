@@ -1081,6 +1081,9 @@ def merchant_analytics(slug: str, key: str = ""):
     """
 
 
+import time as _time
+
+
 RADAR_FEEDS = [
     ("DEV.to #fastapi", "https://dev.to/feed/tag/fastapi"),
     ("DEV.to #python", "https://dev.to/feed/tag/python"),
@@ -1096,7 +1099,7 @@ RADAR_CATALOG = """
 """
 
 
-def _fetch_recent_feed_posts(limit_per_feed: int = 2) -> tuple[list[dict], list[str]]:
+def _fetch_recent_feed_posts(limit_per_feed: int = 1) -> tuple[list[dict], list[str]]:
     posts = []
     feed_errors = []
     headers = {"User-Agent": "CodeCraft-BuyerRadar/1.0"}
@@ -1110,15 +1113,15 @@ def _fetch_recent_feed_posts(limit_per_feed: int = 2) -> tuple[list[dict], list[
             for item in root.findall("./channel/item")[:limit_per_feed]:
                 title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
-                body = (item.findtext("description") or "")[:600]
+                body = (item.findtext("description") or "")[:450]
                 if link:
                     posts.append({"source": source_name, "title": title, "url": link, "snippet": body})
         except Exception as exc:
             feed_errors.append(f"{source_name}: {exc}")
 
-    # 2. Stack Exchange JSON API (never blocked like XML RSS)
+    # 2. Stack Exchange JSON API
     for tag in ["microsoft-fabric", "fastapi", "sql-server"]:
-        se_url = f"https://api.stackexchange.com/2.3/questions?order=desc&sort=creation&tagged={tag}&site=stackoverflow&pagesize=2"
+        se_url = f"https://api.stackexchange.com/2.3/questions?order=desc&sort=creation&tagged={tag}&site=stackoverflow&pagesize=1"
         try:
             with urllib.request.urlopen(urllib.request.Request(se_url, headers=headers), timeout=10) as resp:
                 raw_bytes = resp.read()
@@ -1141,13 +1144,13 @@ def _fetch_recent_feed_posts(limit_per_feed: int = 2) -> tuple[list[dict], list[
 
     # 3. Hacker News Algolia API
     try:
-        hn_url = "https://hn.algolia.com/api/v1/search_by_date?query=FastAPI+OR+Fabric+OR+ETL&tags=(story,ask_hn)&hitsPerPage=3"
+        hn_url = "https://hn.algolia.com/api/v1/search_by_date?query=FastAPI+OR+Fabric+OR+ETL&tags=(story,ask_hn)&hitsPerPage=2"
         with urllib.request.urlopen(urllib.request.Request(hn_url, headers=headers), timeout=10) as resp:
             hn_data = json.loads(resp.read().decode("utf-8"))
         for hit in hn_data.get("hits", []):
             obj_id = hit.get("objectID", "")
             title = (hit.get("title") or "").strip()
-            body = (hit.get("story_text") or "")[:600]
+            body = (hit.get("story_text") or "")[:450]
             if obj_id and title:
                 posts.append({
                     "source": "Hacker News",
@@ -1161,22 +1164,71 @@ def _fetch_recent_feed_posts(limit_per_feed: int = 2) -> tuple[list[dict], list[
     return posts, feed_errors
 
 
-def _score_post_with_llm(post: dict, store_url: str) -> dict:
+def _fallback_match(post: dict, store_url: str, note: str = "") -> dict:
+    text_blob = f"{post['title']} {post['snippet']}".lower()
+    if any(k in text_blob for k in ["dp-600", "dp-700", "fabric", "directlake", "kql", "onelake"]):
+        prod = "Microsoft Fabric DP-600 & DP-700 Exam Cheat-Sheet Vault (₹299)"
+        reply = (
+            f"For Microsoft Fabric, focus on DirectLake framing rules, SQL analytics endpoint vs. Warehouse modeling, "
+            f"and V-Order/partitioning trade-offs. I put together a structured prep & architecture vault here if it helps: {store_url}"
+        )
+    elif any(k in text_blob for k in ["fastapi", "razorpay", "saas", "boilerplate", "stripe", "webhook"]):
+        prod = "FastAPI + Razorpay + Neon SaaS Boilerplate (₹499)"
+        reply = (
+            f"Make sure payment verification runs server-side before provisioning access, and keep your webhook handler idempotent "
+            f"by checking order/payment IDs in Postgres. We also maintain a FastAPI + Razorpay + Neon starter boilerplate at {store_url}"
+        )
+    elif any(k in text_blob for k in ["sql server", "t-sql", "merge", "etl", "pyodbc", "sqlalchemy", "hash"]):
+        prod = "Production Python + SQL Server ETL Starter Kit (₹399)"
+        reply = (
+            f"Computing a deterministic row hash in Python and pairing it with a T-SQL MERGE or delta insert avoids unnecessary "
+            f"writes and keeps batch runs idempotent. You can check out our Python + SQL Server ETL starter kit at {store_url}"
+        )
+    else:
+        prod = "AI Automation & Python Workflow Swipe File (₹199)"
+        reply = (
+            f"Enforcing strict JSON schemas and deterministic fallbacks makes LLM classification much more reliable in production "
+            f"workflows. More Python & automation templates are available at {store_url}"
+        )
+
+    return {
+        "score": 5,
+        "matched_product": prod,
+        "reason": note or "Matched via keyword intent fallback.",
+        "draft_reply": reply
+    }
+
+
+def _call_groq_fallback(prompt: str) -> dict | None:
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not groq_key:
+        return None
+    payload = json.dumps({
+        "model": "llama-3.1-8b-instant",
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=payload,
+        headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return json.loads(data["choices"][0]["message"]["content"])
+    except Exception:
+        return None
+
+
+def _score_post_with_llm(post: dict, store_url: str) -> tuple[dict, str]:
     api_key = os.getenv("LLM_API_KEY", "").strip()
     if not api_key:
-        return {
-            "score": 5,
-            "matched_product": "Set LLM_API_KEY in Render for AI scoring",
-            "reason": "Showing raw keyword match because LLM_API_KEY is not configured.",
-            "draft_reply": f"Here is a clean pattern you can adapt for this workflow. If you want the complete production starter kit, check out {store_url}"
-        }
+        return _fallback_match(post, store_url, "LLM_API_KEY not set; using keyword match."), ""
 
-    configured_model = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip()
-    models_to_try = []
-    for m in [configured_model, "gemini-3.8-flash"]:
-        if m and m not in models_to_try:
-            models_to_try.append(m)
-
+    model = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
     prompt = (
         f"Evaluate if the author of this developer post is a potential buyer or learner who would benefit from:\n{RADAR_CATALOG}\n\n"
         f"Post Title: {post['title']}\n"
@@ -1186,35 +1238,36 @@ def _score_post_with_llm(post: dict, store_url: str) -> dict:
         f"naturally mentioning the matching kit at {store_url})."
     )
 
-    last_err = ""
-    for model in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        payload = json.dumps({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "responseMimeType": "application/json"
-            }
-        }).encode("utf-8")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json"
+        }
+    }).encode("utf-8")
 
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(raw_text)
-        except urllib.error.HTTPError as exc:
-            err_detail = exc.read().decode("utf-8", errors="ignore")[:180]
-            last_err = f"HTTP {exc.code} ({model}): {err_detail}"
-        except Exception as exc:
-            last_err = f"{model}: {exc}"
-
-    return {"score": -1, "matched_product": "LLM Error", "reason": last_err, "draft_reply": ""}
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+            return json.loads(raw_text), ""
+    except urllib.error.HTTPError as exc:
+        err_detail = exc.read().decode("utf-8", errors="ignore")[:160]
+        if exc.code == 429:
+            groq_res = _call_groq_fallback(prompt)
+            if groq_res:
+                return groq_res, f"Gemini 429 quota hit; scored via Groq fallback."
+            return _fallback_match(post, store_url, "Gemini free quota reached; showing keyword-matched lead."), f"HTTP 429 ({model}): {err_detail}"
+        return _fallback_match(post, store_url, f"LLM fallback ({exc.code}); showing keyword match."), f"HTTP {exc.code} ({model}): {err_detail}"
+    except Exception as exc:
+        return _fallback_match(post, store_url, "LLM timeout/error; showing keyword match."), f"{model}: {exc}"
 
 
 @app.get("/radar", response_class=HTMLResponse)
@@ -1227,16 +1280,16 @@ def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
     leads_html = "<p style='color:#64748b;'>Click <strong>Scan Live Feeds Now</strong> to find global buyer leads across DEV.to, Stack Overflow & Hacker News.</p>"
 
     if scan == 1:
-        posts, feed_errors = _fetch_recent_feed_posts(limit_per_feed=2)
+        posts, feed_errors = _fetch_recent_feed_posts(limit_per_feed=1)
+        posts = posts[:8]
         cards = []
-        llm_errors = []
+        llm_warnings = []
 
         for idx, p in enumerate(posts):
-            res = _score_post_with_llm(p, store_url)
+            res, warn = _score_post_with_llm(p, store_url)
+            if warn:
+                llm_warnings.append(warn)
             score = int(res.get("score", 0))
-            if score == -1:
-                llm_errors.append(res.get("reason", "Unknown LLM error"))
-                continue
             if score < 4:
                 continue
             safe_title = html.escape(p["title"])
@@ -1256,10 +1309,11 @@ def buyer_radar_dashboard(request: Request, key: str = "", scan: int = 0):
                 f"<a class='open-btn' href='{safe_url}' target='_blank'>Open Thread →</a>"
                 f"</div></div>"
             )
+            _time.sleep(1.5)
 
         status_line = f"<p style='font-size:13px;color:#475569;margin-bottom:14px;'>Scanned <strong>{len(posts)}</strong> targeted posts · Found <strong>{len(cards)}</strong> leads (score ≥ 4).</p>"
-        if llm_errors:
-            status_line += f"<p style='font-size:12px;color:#b91c1c;background:#fef2f2;padding:10px;border-radius:6px;'>LLM API Warning: {html.escape(llm_errors[0])}</p>"
+        if llm_warnings:
+            status_line += f"<p style='font-size:12px;color:#92400e;background:#fffbeb;padding:10px;border-radius:6px;'>Quota / LLM Note: {html.escape(llm_warnings[0])}</p>"
         if feed_errors:
             status_line += f"<p style='font-size:12px;color:#92400e;background:#fffbeb;padding:10px;border-radius:6px;'>Feed Note: {html.escape('; '.join(feed_errors[:2]))}</p>"
 
