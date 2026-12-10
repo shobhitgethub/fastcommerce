@@ -663,6 +663,36 @@ def delete_product(payload: DeleteProductPayload):
     return {"success": True}
 
 
+@app.get("/api/order-status/{order_id}")
+def get_order_status(order_id: str):
+    clean_oid = order_id.strip()
+    if not clean_oid:
+        raise HTTPException(status_code=400, detail="Order ID required")
+
+    with engine.connect() as conn:
+        row = conn.execute(text("""
+            SELECT o.status, COALESCE(p.delivery_file_url, 'https://github.com')
+            FROM orders o
+            JOIN products p ON o.product_id = p.id
+            WHERE o.order_id = :oid
+        """), {"oid": clean_oid}).fetchone()
+
+    if not row:
+        return {"paid": False}
+
+    status_val, raw_url = row
+    final_url = raw_url
+    parsed = urlparse(raw_url.strip())
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if parsed.netloc.lower() == "github.com" and len(parts) >= 2:
+        final_url = f"https://github.com/{parts[0]}/{parts[1].removesuffix('.git')}/invitations"
+
+    return {
+        "paid": status_val == "paid",
+        "download_url": final_url
+    }
+
+
 @app.get("/store/{slug}", response_class=HTMLResponse)
 def get_store(slug: str):
     with engine.connect() as conn:
@@ -770,6 +800,60 @@ def get_store(slug: str):
             </div>
         </div>
         <script>
+            function showFulfilledUI(productId, downloadUrl, githubUser, inviteSent) {
+                const emailInput = document.getElementById('buyer-email-' + productId);
+                const ghInput = document.getElementById('buyer-gh-' + productId);
+                const buyBtn = document.getElementById('buy-btn-' + productId);
+                const deliveryBox = document.getElementById('delivery-' + productId);
+                const deliveryMsg = document.getElementById('delivery-msg-' + productId);
+                const dlLink = document.getElementById('download-link-' + productId);
+
+                if (emailInput) emailInput.style.display = 'none';
+                if (ghInput) ghInput.style.display = 'none';
+                if (buyBtn) buyBtn.style.display = 'none';
+                if (dlLink && downloadUrl) dlLink.href = downloadUrl;
+                if (deliveryMsg) {
+                    deliveryMsg.innerText = inviteSent
+                        ? "Payment verified and a private GitHub repository invitation was sent to @" + (githubUser || "your account") + "."
+                        : "Payment verified. Use the link below to access your repository.";
+                }
+                if (deliveryBox) deliveryBox.style.display = 'block';
+            }
+
+            window.addEventListener('DOMContentLoaded', async function() {
+                for (let i = 0; i < localStorage.length; i++) {
+                    const k = localStorage.key(i);
+                    if (k && k.startsWith('codecraft_fulfilled_')) {
+                        const prodId = k.replace('codecraft_fulfilled_', '');
+                        try {
+                            const saved = JSON.parse(localStorage.getItem(k) || '{}');
+                            if (saved.download_url) {
+                                showFulfilledUI(prodId, saved.download_url, saved.github_user, saved.invite_sent);
+                            }
+                        } catch (_) {}
+                    }
+                    if (k && k.startsWith('codecraft_pending_')) {
+                        const prodId = k.replace('codecraft_pending_', '');
+                        const pendingOrderId = localStorage.getItem(k);
+                        if (pendingOrderId) {
+                            try {
+                                const stRes = await fetch('/api/order-status/' + encodeURIComponent(pendingOrderId));
+                                const stData = await stRes.json();
+                                if (stData.paid && stData.download_url) {
+                                    localStorage.removeItem(k);
+                                    localStorage.setItem('codecraft_fulfilled_' + prodId, JSON.stringify({
+                                        download_url: stData.download_url,
+                                        github_user: '',
+                                        invite_sent: true
+                                    }));
+                                    showFulfilledUI(prodId, stData.download_url, '', true);
+                                }
+                            } catch (_) {}
+                        }
+                    }
+                }
+            });
+
             async function startCheckout(productId, productTitle) {
                 const emailInput = document.getElementById('buyer-email-' + productId);
                 const ghInput = document.getElementById('buyer-gh-' + productId);
@@ -806,6 +890,8 @@ def get_store(slug: str):
                         return;
                     }
 
+                    localStorage.setItem('codecraft_pending_' + productId, data.order_id);
+
                     const rzp = new Razorpay({
                         "key": data.key_id,
                         "amount": data.amount,
@@ -840,19 +926,13 @@ def get_store(slug: str):
                                 });
                                 const result = await verifyRes.json();
                                 if (verifyRes.ok && result.success) {
-                                    emailInput.style.display = 'none';
-                                    ghInput.style.display = 'none';
-                                    buyBtn.style.display = 'none';
-                                    const deliveryBox = document.getElementById('delivery-' + productId);
-                                    const deliveryMsg = document.getElementById('delivery-msg-' + productId);
-                                    const dlLink = document.getElementById('download-link-' + productId);
-                                    dlLink.href = result.download_url;
-                                    if (deliveryMsg) {
-                                        deliveryMsg.innerText = result.github_invite_sent
-                                            ? "Payment verified and a private GitHub repository invitation was sent to @" + githubUser + "."
-                                            : "Payment verified. Use the link below to access your repository.";
-                                    }
-                                    deliveryBox.style.display = 'block';
+                                    localStorage.removeItem('codecraft_pending_' + productId);
+                                    localStorage.setItem('codecraft_fulfilled_' + productId, JSON.stringify({
+                                        download_url: result.download_url,
+                                        github_user: githubUser,
+                                        invite_sent: Boolean(result.github_invite_sent)
+                                    }));
+                                    showFulfilledUI(productId, result.download_url, githubUser, Boolean(result.github_invite_sent));
                                 } else {
                                     alert("Verification issue: " + (result.detail || "Please contact support@codecraft.in with Payment ID: " + response.razorpay_payment_id));
                                     buyBtn.disabled = false;
@@ -1134,7 +1214,6 @@ def _fetch_recent_feed_posts() -> tuple[list[dict], list[str]]:
     feed_errors = []
     headers = {"User-Agent": "CodeCraft-BuyerRadar/1.0"}
 
-    # 1. DEV.to discussion/help feeds (skip passive tutorial posts)
     for source_name, feed_url in RADAR_FEEDS:
         req = urllib.request.Request(feed_url, headers=headers)
         try:
@@ -1149,7 +1228,6 @@ def _fetch_recent_feed_posts() -> tuple[list[dict], list[str]]:
         except Exception as exc:
             feed_errors.append(f"{source_name}: {exc}")
 
-    # 2. Stack Exchange JSON API (questions only)
     for tag in ["microsoft-fabric", "fastapi", "sql-server"]:
         se_url = f"https://api.stackexchange.com/2.3/questions?order=desc&sort=creation&tagged={tag}&site=stackoverflow&pagesize=3"
         try:
@@ -1172,7 +1250,6 @@ def _fetch_recent_feed_posts() -> tuple[list[dict], list[str]]:
         except Exception as exc:
             feed_errors.append(f"StackOverflow [{tag}]: {exc}")
 
-    # 3. Hacker News Ask HN / Show HN API
     try:
         hn_url = "https://hn.algolia.com/api/v1/search_by_date?query=FastAPI+OR+Fabric+OR+ETL+OR+Razorpay&tags=(story,ask_hn)&hitsPerPage=4"
         with urllib.request.urlopen(urllib.request.Request(hn_url, headers=headers), timeout=10) as resp:
