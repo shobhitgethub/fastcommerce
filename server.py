@@ -2,6 +2,7 @@ import os
 import json
 import html
 import gzip
+import time as _time
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
@@ -772,6 +773,7 @@ def get_store(slug: str):
             async function startCheckout(productId, productTitle) {
                 const emailInput = document.getElementById('buyer-email-' + productId);
                 const ghInput = document.getElementById('buyer-gh-' + productId);
+                const buyBtn = document.getElementById('buy-btn-' + productId);
                 const buyerEmail = emailInput ? emailInput.value.trim() : "";
                 const githubUser = ghInput ? ghInput.value.trim().replace(/^@+/, '') : "";
 
@@ -786,56 +788,89 @@ def get_store(slug: str):
                     return;
                 }
 
-                const res = await fetch('/api/order/' + productId, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ github_username: githubUser })
-                });
-                const data = await res.json();
+                buyBtn.disabled = true;
+                buyBtn.innerText = "Creating Order...";
 
-                if (!res.ok) {
-                    alert(data.detail || "Error generating order");
-                    return;
-                }
+                try {
+                    const res = await fetch('/api/order/' + productId, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ github_username: githubUser })
+                    });
+                    const data = await res.json();
 
-                const rzp = new Razorpay({
-                    "key": data.key_id,
-                    "amount": data.amount,
-                    "currency": "INR",
-                    "name": __STORE_NAME__,
-                    "description": productTitle,
-                    "order_id": data.order_id,
-                    "prefill": {
-                        "email": buyerEmail
-                    },
-                    "handler": async function(response) {
-                        const verifyRes = await fetch('/api/verify-and-fulfill', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                razorpay_order_id: response.razorpay_order_id,
-                                razorpay_payment_id: response.razorpay_payment_id,
-                                razorpay_signature: response.razorpay_signature,
-                                product_id: productId,
-                                buyer_email: buyerEmail,
-                                github_username: githubUser
-                            })
-                        });
-                        const result = await verifyRes.json();
-                        if (result.success) {
-                            emailInput.style.display = 'none';
-                            ghInput.style.display = 'none';
-                            document.getElementById('buy-btn-' + productId).style.display = 'none';
-                            const deliveryBox = document.getElementById('delivery-' + productId);
-                            const dlLink = document.getElementById('download-link-' + productId);
-                            dlLink.href = result.download_url;
-                            deliveryBox.style.display = 'block';
-                        } else {
-                            alert("Payment verification failed.");
-                        }
+                    if (!res.ok) {
+                        alert(data.detail || "Error generating order");
+                        buyBtn.disabled = false;
+                        buyBtn.innerText = "Buy Now";
+                        return;
                     }
-                });
-                rzp.open();
+
+                    const rzp = new Razorpay({
+                        "key": data.key_id,
+                        "amount": data.amount,
+                        "currency": "INR",
+                        "name": __STORE_NAME__,
+                        "description": productTitle,
+                        "order_id": data.order_id,
+                        "prefill": {
+                            "email": buyerEmail
+                        },
+                        "modal": {
+                            "ondismiss": function() {
+                                buyBtn.disabled = false;
+                                buyBtn.innerText = "Buy Now";
+                            }
+                        },
+                        "handler": async function(response) {
+                            buyBtn.disabled = true;
+                            buyBtn.innerText = "Verifying payment & granting GitHub access...";
+                            try {
+                                const verifyRes = await fetch('/api/verify-and-fulfill', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                        razorpay_order_id: response.razorpay_order_id,
+                                        razorpay_payment_id: response.razorpay_payment_id,
+                                        razorpay_signature: response.razorpay_signature,
+                                        product_id: productId,
+                                        buyer_email: buyerEmail,
+                                        github_username: githubUser
+                                    })
+                                });
+                                const result = await verifyRes.json();
+                                if (verifyRes.ok && result.success) {
+                                    emailInput.style.display = 'none';
+                                    ghInput.style.display = 'none';
+                                    buyBtn.style.display = 'none';
+                                    const deliveryBox = document.getElementById('delivery-' + productId);
+                                    const deliveryMsg = document.getElementById('delivery-msg-' + productId);
+                                    const dlLink = document.getElementById('download-link-' + productId);
+                                    dlLink.href = result.download_url;
+                                    if (deliveryMsg) {
+                                        deliveryMsg.innerText = result.github_invite_sent
+                                            ? "Payment verified and a private GitHub repository invitation was sent to @" + githubUser + "."
+                                            : "Payment verified. Use the link below to access your repository.";
+                                    }
+                                    deliveryBox.style.display = 'block';
+                                } else {
+                                    alert("Verification issue: " + (result.detail || "Please contact support@codecraft.in with Payment ID: " + response.razorpay_payment_id));
+                                    buyBtn.disabled = false;
+                                    buyBtn.innerText = "Buy Now";
+                                }
+                            } catch (err) {
+                                alert("Network error while verifying payment (" + err.message + "). Payment ID: " + response.razorpay_payment_id);
+                                buyBtn.disabled = false;
+                                buyBtn.innerText = "Buy Now";
+                            }
+                        }
+                    });
+                    rzp.open();
+                } catch (err) {
+                    alert("Could not start checkout: " + err.message);
+                    buyBtn.disabled = false;
+                    buyBtn.innerText = "Buy Now";
+                }
             }
         </script>
     </body>
@@ -1157,9 +1192,6 @@ def _fetch_recent_feed_posts() -> tuple[list[dict], list[str]]:
         feed_errors.append(f"Hacker News: {exc}")
 
     return posts, feed_errors
-
-
-import time as _time
 
 
 def _call_groq_batch(prompt: str) -> tuple[list[dict], str]:
