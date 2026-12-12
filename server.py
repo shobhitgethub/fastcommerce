@@ -6,7 +6,7 @@ import time as _time
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 from datetime import timezone, timedelta
 import razorpay
 from fastapi import FastAPI, HTTPException, Request, Header
@@ -24,6 +24,13 @@ key_secret = os.getenv("RAZORPAY_KEY_SECRET", "")
 client = razorpay.Client(auth=(key_id, key_secret)) if (key_id and key_secret) else None
 
 app = FastAPI(title="CodeCraft Digital Store")
+
+
+def build_github_invite_login_url(owner: str, repo: str) -> str:
+    """Wraps the private repo invitation URL in GitHub's login redirect so unauthenticated users see a login prompt instead of a 404."""
+    clean_repo = repo.removesuffix(".git")
+    invite_url = f"https://github.com/{owner}/{clean_repo}/invitations"
+    return f"https://github.com/login?return_to={quote(invite_url, safe='')}"
 
 
 def seed_default_store():
@@ -119,14 +126,14 @@ def grant_github_repo_access(repo_url: str, github_username: str) -> tuple[bool,
     try:
         with urllib.request.urlopen(req, timeout=12) as resp:
             if resp.status in (201, 204):
-                return True, f"https://github.com/{owner}/{repo}/invitations"
+                return True, build_github_invite_login_url(owner, repo)
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="ignore")
         print(f"GitHub collaborator invite HTTP {e.code} for {clean_user} on {owner}/{repo}: {err_body}")
     except Exception as e:
         print(f"GitHub collaborator invite error: {e}")
 
-    return False, f"https://github.com/{owner}/{repo}"
+    return False, build_github_invite_login_url(owner, repo)
 
 
 def send_delivery_email(to_email: str, product_title: str, delivery_url: str, payment_id: str, github_username: str = ""):
@@ -140,7 +147,7 @@ def send_delivery_email(to_email: str, product_title: str, delivery_url: str, pa
     if github_username.strip():
         gh_note = (
             f"<p style='color:#334155;'>A private GitHub repository collaborator invitation has been sent to "
-            f"<strong>@{html.escape(github_username.strip().lstrip('@'))}</strong>. Accept the invite using the button below to clone or download the files.</p>"
+            f"<strong>@{html.escape(github_username.strip().lstrip('@'))}</strong>. Make sure you are signed into that GitHub account, then accept the invite using the button below to clone or download the files.</p>"
         )
 
     body = json.dumps({
@@ -685,7 +692,7 @@ def get_order_status(order_id: str):
     parsed = urlparse(raw_url.strip())
     parts = [p for p in parsed.path.strip("/").split("/") if p]
     if parsed.netloc.lower() == "github.com" and len(parts) >= 2:
-        final_url = f"https://github.com/{parts[0]}/{parts[1].removesuffix('.git')}/invitations"
+        final_url = build_github_invite_login_url(parts[0], parts[1])
 
     return {
         "paid": status_val == "paid",
@@ -761,6 +768,7 @@ def get_store(slug: str):
             f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 GitHub Access Granted!</h3>'
             f'<p id="delivery-msg-{prod_id}" style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified and a private repository invitation has been sent to your GitHub account.</p>'
             f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Accept GitHub Invite & Open Repo</a>'
+            f'<p style="font-size:11px; color:#065f46; margin:10px 0 0;">Tip: Ensure you are signed into the invited GitHub account when opening the link (otherwise GitHub displays a 404 page).</p>'
             f'</div>'
             f'</div>'
         )
@@ -815,7 +823,7 @@ def get_store(slug: str):
                 if (deliveryMsg) {
                     deliveryMsg.innerText = inviteSent
                         ? "Payment verified and a private GitHub repository invitation was sent to @" + (githubUser || "your account") + "."
-                        : "Payment verified. Use the link below to access your repository.";
+                        : "Payment verified. Sign into @" + (githubUser || "your invited GitHub account") + " and use the link below to access your repository.";
                 }
                 if (deliveryBox) deliveryBox.style.display = 'block';
             }
