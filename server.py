@@ -44,7 +44,7 @@ def seed_default_store():
             merchant_id = res.fetchone()[0]
             conn.execute(
                 text("INSERT INTO products (merchant_id, title, price_rupees, delivery_file_url) VALUES (:mid, :title, :price, :url)"),
-                {"mid": merchant_id, "title": "FastAPI + Razorpay + Neon SaaS Boilerplate", "price": 499, "url": "https://github.com/shobhitgithub/FastAPI-Razorpay-Neon-Boilerplate"}
+                {"mid": merchant_id, "title": "FastAPI + Razorpay + Neon SaaS Boilerplate", "price": 499, "url": "https://github.com/shobhitgethub/FastAPI-Razorpay-Neon-Boilerplate"}
             )
 
 
@@ -92,22 +92,28 @@ class VerifyPaymentPayload(BaseModel):
     github_username: str = ""
 
 
-def grant_github_repo_access(repo_url: str, github_username: str) -> tuple[bool, str]:
-    """Invites a buyer's GitHub username as a read-only collaborator on a private GitHub repo."""
+def grant_github_repo_access(repo_url: str, github_username: str) -> tuple[bool, str, str]:
+    """Invites a buyer's GitHub username as a read-only collaborator. Returns (invited, url, diagnostic_error)."""
     pat = os.getenv("GITHUB_PAT", "").strip()
     clean_user = github_username.strip().lstrip("@")
-    if not pat or not clean_user:
-        return False, repo_url
+    clean_url = (repo_url or "").strip() or "https://github.com"
 
-    parsed = urlparse(repo_url.strip())
+    if not clean_user:
+        return False, clean_url, "No GitHub username provided at checkout."
+    if not pat:
+        return False, clean_url, "GITHUB_PAT environment variable is missing on the server."
+
+    parsed = urlparse(clean_url)
     if parsed.netloc.lower() != "github.com":
-        return False, repo_url
+        return False, clean_url, f"Delivery URL '{clean_url}' is not a github.com repository URL."
 
     parts = [p for p in parsed.path.strip("/").split("/") if p]
     if len(parts) < 2:
-        return False, repo_url
+        return False, clean_url, f"Delivery URL '{clean_url}' does not contain both <owner> and <repo>."
 
     owner, repo = parts[0], parts[1].removesuffix(".git")
+    repo_web_url = f"https://github.com/{owner}/{repo}"
+    invite_url = build_github_invite_login_url(owner, repo)
     api_url = f"https://api.github.com/repos/{owner}/{repo}/collaborators/{clean_user}"
     payload = json.dumps({"permission": "pull"}).encode("utf-8")
 
@@ -126,29 +132,50 @@ def grant_github_repo_access(repo_url: str, github_username: str) -> tuple[bool,
     try:
         with urllib.request.urlopen(req, timeout=12) as resp:
             if resp.status in (201, 204):
-                return True, build_github_invite_login_url(owner, repo)
+                return True, invite_url, ""
+            diag = f"Unexpected GitHub status {resp.status} for @{clean_user} on {owner}/{repo}"
+            print(f"[GITHUB_INVITE_DIAG] {diag}")
+            return False, repo_web_url, diag
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        print(f"GitHub collaborator invite HTTP {e.code} for {clean_user} on {owner}/{repo}: {err_body}")
+        err_body = e.read().decode("utf-8", errors="ignore").strip()
+        diag = f"GitHub API HTTP {e.code} for @{clean_user} on {owner}/{repo}: {err_body[:240]}"
+        print(f"[GITHUB_INVITE_DIAG] {diag}")
+        return False, repo_web_url, diag
     except Exception as e:
-        print(f"GitHub collaborator invite error: {e}")
+        diag = f"GitHub API request failed for @{clean_user} on {owner}/{repo}: {e}"
+        print(f"[GITHUB_INVITE_DIAG] {diag}")
+        return False, repo_web_url, diag
 
-    return False, build_github_invite_login_url(owner, repo)
 
-
-def send_delivery_email(to_email: str, product_title: str, delivery_url: str, payment_id: str, github_username: str = ""):
+def send_delivery_email(
+    to_email: str,
+    product_title: str,
+    delivery_url: str,
+    payment_id: str,
+    github_username: str = "",
+    invite_sent: bool = False,
+    invite_error: str = ""
+):
     """Sends a transactional receipt and repository access link via Resend HTTP API."""
     api_key = os.getenv("RESEND_API_KEY", "").strip()
     from_email = os.getenv("FROM_EMAIL", "CodeCraft Store <onboarding@resend.dev>").strip()
     if not api_key or not to_email:
         return
 
-    gh_note = ""
-    if github_username.strip():
+    clean_user = github_username.strip().lstrip("@")
+    if invite_sent and clean_user:
         gh_note = (
             f"<p style='color:#334155;'>A private GitHub repository collaborator invitation has been sent to "
-            f"<strong>@{html.escape(github_username.strip().lstrip('@'))}</strong>. Make sure you are signed into that GitHub account, then accept the invite using the button below to clone or download the files.</p>"
+            f"<strong>@{html.escape(clean_user)}</strong>. Make sure you are signed into that GitHub account, then accept the invite using the button below to clone or download the files.</p>"
         )
+    elif clean_user:
+        gh_note = (
+            f"<p style='color:#991b1b;'>Automatic GitHub invite for <strong>@{html.escape(clean_user)}</strong> "
+            f"needs attention ({html.escape(invite_error or 'invite not confirmed')}). "
+            f"Please contact support@codecraft.in with your Payment ID and GitHub username.</p>"
+        )
+    else:
+        gh_note = ""
 
     body = json.dumps({
         "from": from_email,
@@ -163,7 +190,7 @@ def send_delivery_email(to_email: str, product_title: str, delivery_url: str, pa
             f"<p style='margin:24px 0;'>"
             f"<a href='{html.escape(delivery_url, quote=True)}' "
             f"style='background:#0284c7;color:#ffffff;padding:12px 20px;border-radius:6px;text-decoration:none;font-weight:bold;'>"
-            f"Accept GitHub Access & Download</a></p>"
+            f"Open GitHub Link</a></p>"
             f"<p style='font-size:12px;color:#64748b;'>If the button does not work, copy this link into your browser:<br>"
             f"{html.escape(delivery_url)}</p>"
             f"</div>"
@@ -209,8 +236,8 @@ def record_paid_order(
     product_id: int,
     buyer_email: str = "",
     github_username: str = ""
-) -> tuple[str, bool]:
-    """Idempotently records a paid order, grants GitHub access, sends receipt email once, and returns (url, invite_sent)."""
+) -> tuple[str, bool, str]:
+    """Idempotently records a paid order, grants GitHub access, sends receipt email once, and returns (url, invite_sent, invite_error)."""
     should_fulfill = False
     product_title = ""
     raw_delivery_url = "https://github.com"
@@ -252,15 +279,26 @@ def record_paid_order(
 
     recipient, gh_user = fetch_buyer_details(razorpay_payment_id, buyer_email, github_username)
     invite_sent = False
+    invite_error = ""
     final_url = raw_delivery_url
 
-    if gh_user and "github.com/" in raw_delivery_url.lower():
-        invite_sent, final_url = grant_github_repo_access(raw_delivery_url, gh_user)
+    if "github.com/" in raw_delivery_url.lower():
+        invite_sent, final_url, invite_error = grant_github_repo_access(raw_delivery_url, gh_user)
+    else:
+        invite_error = f"Non-GitHub delivery URL configured: {raw_delivery_url}"
 
     if should_fulfill and recipient:
-        send_delivery_email(recipient, product_title, final_url, razorpay_payment_id, gh_user)
+        send_delivery_email(
+            recipient,
+            product_title,
+            final_url,
+            razorpay_payment_id,
+            gh_user,
+            invite_sent=invite_sent,
+            invite_error=invite_error
+        )
 
-    return final_url, invite_sent
+    return final_url, invite_sent, invite_error
 
 
 @app.get("/health")
@@ -406,7 +444,7 @@ def merchant_dashboard():
             </div>
             <div class="form-group">
                 <label>Private GitHub Repository URL</label>
-                <input type="url" id="add_url" placeholder="https://github.com/shobhitgithub/Repo-Name" required>
+                <input type="url" id="add_url" placeholder="https://github.com/shobhitgethub/Repo-Name" required>
             </div>
             <div class="form-group">
                 <label>Admin Secret Password</label>
@@ -765,10 +803,11 @@ def get_store(slug: str):
             f'<button id="buy-btn-{prod_id}" onclick="startCheckout({prod_id}, {safe_js_title})">Buy Now</button>'
             f'<p style="font-size:11px; color:#94a3b8; margin-top:16px;">Instant Private GitHub Repo Access · Platform Fee: {fee_percent}% (₹{platform_cut})</p>'
             f'<div id="delivery-{prod_id}" class="delivery-box">'
-            f'<h3 style="color:#065f46; margin: 0 0 8px;">🎉 GitHub Access Granted!</h3>'
+            f'<h3 id="delivery-heading-{prod_id}" style="color:#065f46; margin: 0 0 8px;">🎉 GitHub Access Granted!</h3>'
             f'<p id="delivery-msg-{prod_id}" style="font-size:13px; color:#047857; margin:0 0 12px;">Your payment was verified and a private repository invitation has been sent to your GitHub account.</p>'
+            f'<pre id="delivery-diag-{prod_id}" class="diag-box"></pre>'
             f'<a id="download-link-{prod_id}" href="#" target="_blank">📥 Accept GitHub Invite & Open Repo</a>'
-            f'<p style="font-size:11px; color:#065f46; margin:10px 0 0;">Tip: Ensure you are signed into the invited GitHub account when opening the link (otherwise GitHub displays a 404 page).</p>'
+            f'<p id="delivery-tip-{prod_id}" style="font-size:11px; color:#065f46; margin:10px 0 0;">Tip: Ensure you are signed into the invited GitHub account when opening the link (otherwise GitHub displays a 404 page).</p>'
             f'</div>'
             f'</div>'
         )
@@ -790,7 +829,10 @@ def get_store(slug: str):
             button { background: #0284c7; color: white; border: none; padding: 12px; width: 100%; border-radius: 6px; font-weight: bold; font-size: 15px; cursor: pointer; }
             button:hover { background: #0369a1; }
             .delivery-box { display: none; margin-top: 20px; padding: 16px; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; }
+            .delivery-box.warn { background: #fef2f2; border-color: #fecaca; }
             .delivery-box a { color: #047857; font-weight: bold; text-decoration: underline; }
+            .delivery-box.warn a { color: #991b1b; }
+            .diag-box { display: none; margin: 10px 0 12px; padding: 10px; background: #fff; border: 1px solid #fca5a5; border-radius: 6px; font-size: 11px; color: #7f1d1d; text-align: left; white-space: pre-wrap; word-break: break-word; }
             .policies { max-width: 680px; margin: 28px auto 0; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #64748b; line-height: 1.5; text-align: left; }
         </style>
     </head>
@@ -808,23 +850,53 @@ def get_store(slug: str):
             </div>
         </div>
         <script>
-            function showFulfilledUI(productId, downloadUrl, githubUser, inviteSent) {
+            function showFulfilledUI(productId, downloadUrl, githubUser, inviteSent, inviteError) {
                 const emailInput = document.getElementById('buyer-email-' + productId);
                 const ghInput = document.getElementById('buyer-gh-' + productId);
                 const buyBtn = document.getElementById('buy-btn-' + productId);
                 const deliveryBox = document.getElementById('delivery-' + productId);
+                const deliveryHeading = document.getElementById('delivery-heading-' + productId);
                 const deliveryMsg = document.getElementById('delivery-msg-' + productId);
+                const diagBox = document.getElementById('delivery-diag-' + productId);
                 const dlLink = document.getElementById('download-link-' + productId);
+                const tipEl = document.getElementById('delivery-tip-' + productId);
 
                 if (emailInput) emailInput.style.display = 'none';
                 if (ghInput) ghInput.style.display = 'none';
                 if (buyBtn) buyBtn.style.display = 'none';
                 if (dlLink && downloadUrl) dlLink.href = downloadUrl;
-                if (deliveryMsg) {
-                    deliveryMsg.innerText = inviteSent
-                        ? "Payment verified and a private GitHub repository invitation was sent to @" + (githubUser || "your account") + "."
-                        : "Payment verified. Sign into @" + (githubUser || "your invited GitHub account") + " and use the link below to access your repository.";
+
+                if (inviteSent) {
+                    if (deliveryBox) deliveryBox.classList.remove('warn');
+                    if (deliveryHeading) {
+                        deliveryHeading.style.color = '#065f46';
+                        deliveryHeading.innerText = '🎉 GitHub Access Granted!';
+                    }
+                    if (deliveryMsg) {
+                        deliveryMsg.style.color = '#047857';
+                        deliveryMsg.innerText = "Payment verified and a private GitHub repository invitation was sent to @" + (githubUser || "your account") + ".";
+                    }
+                    if (diagBox) diagBox.style.display = 'none';
+                    if (dlLink) dlLink.innerText = '📥 Accept GitHub Invite & Open Repo';
+                    if (tipEl) tipEl.style.display = 'block';
+                } else {
+                    if (deliveryBox) deliveryBox.classList.add('warn');
+                    if (deliveryHeading) {
+                        deliveryHeading.style.color = '#991b1b';
+                        deliveryHeading.innerText = '⚠️ Payment Verified — GitHub Invite Diagnostic';
+                    }
+                    if (deliveryMsg) {
+                        deliveryMsg.style.color = '#991b1b';
+                        deliveryMsg.innerText = "Payment succeeded, but GitHub did not confirm a collaborator invite for @" + (githubUser || "the entered user") + ".";
+                    }
+                    if (diagBox) {
+                        diagBox.innerText = inviteError || "No diagnostic message returned.";
+                        diagBox.style.display = 'block';
+                    }
+                    if (dlLink) dlLink.innerText = '🔗 Open Repository Link';
+                    if (tipEl) tipEl.style.display = 'none';
                 }
+
                 if (deliveryBox) deliveryBox.style.display = 'block';
             }
 
@@ -836,7 +908,13 @@ def get_store(slug: str):
                         try {
                             const saved = JSON.parse(localStorage.getItem(k) || '{}');
                             if (saved.download_url) {
-                                showFulfilledUI(prodId, saved.download_url, saved.github_user, saved.invite_sent);
+                                showFulfilledUI(
+                                    prodId,
+                                    saved.download_url,
+                                    saved.github_user,
+                                    Boolean(saved.invite_sent),
+                                    saved.invite_error || ''
+                                );
                             }
                         } catch (_) {}
                     }
@@ -852,9 +930,10 @@ def get_store(slug: str):
                                     localStorage.setItem('codecraft_fulfilled_' + prodId, JSON.stringify({
                                         download_url: stData.download_url,
                                         github_user: '',
-                                        invite_sent: true
+                                        invite_sent: true,
+                                        invite_error: ''
                                     }));
-                                    showFulfilledUI(prodId, stData.download_url, '', true);
+                                    showFulfilledUI(prodId, stData.download_url, '', true, '');
                                 }
                             } catch (_) {}
                         }
@@ -938,9 +1017,16 @@ def get_store(slug: str):
                                     localStorage.setItem('codecraft_fulfilled_' + productId, JSON.stringify({
                                         download_url: result.download_url,
                                         github_user: githubUser,
-                                        invite_sent: Boolean(result.github_invite_sent)
+                                        invite_sent: Boolean(result.github_invite_sent),
+                                        invite_error: result.github_invite_error || ''
                                     }));
-                                    showFulfilledUI(productId, result.download_url, githubUser, Boolean(result.github_invite_sent));
+                                    showFulfilledUI(
+                                        productId,
+                                        result.download_url,
+                                        githubUser,
+                                        Boolean(result.github_invite_sent),
+                                        result.github_invite_error || ''
+                                    );
                                 } else {
                                     alert("Verification issue: " + (result.detail || "Please contact support@codecraft.in with Payment ID: " + response.razorpay_payment_id));
                                     buyBtn.disabled = false;
@@ -1032,7 +1118,7 @@ def verify_and_fulfill(payload: VerifyPaymentPayload):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid payment signature")
 
-    delivery_url, invite_sent = record_paid_order(
+    delivery_url, invite_sent, invite_error = record_paid_order(
         razorpay_order_id=payload.razorpay_order_id,
         razorpay_payment_id=payload.razorpay_payment_id,
         product_id=payload.product_id,
@@ -1043,6 +1129,7 @@ def verify_and_fulfill(payload: VerifyPaymentPayload):
     return {
         "success": True,
         "github_invite_sent": invite_sent,
+        "github_invite_error": invite_error,
         "download_url": delivery_url
     }
 
