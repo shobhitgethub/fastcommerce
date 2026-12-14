@@ -93,7 +93,7 @@ class VerifyPaymentPayload(BaseModel):
 
 
 def grant_github_repo_access(repo_url: str, github_username: str) -> tuple[bool, str, str]:
-    """Invites a buyer's GitHub username as a read-only collaborator. Returns (invited, url, diagnostic_error)."""
+    """Invites a buyer's GitHub username as a collaborator on a private GitHub repo. Returns (invited, url, diagnostic_error)."""
     pat = os.getenv("GITHUB_PAT", "").strip()
     clean_user = github_username.strip().lstrip("@")
     clean_url = (repo_url or "").strip() or "https://github.com"
@@ -115,37 +115,41 @@ def grant_github_repo_access(repo_url: str, github_username: str) -> tuple[bool,
     repo_web_url = f"https://github.com/{owner}/{repo}"
     invite_url = build_github_invite_login_url(owner, repo)
     api_url = f"https://api.github.com/repos/{owner}/{repo}/collaborators/{clean_user}"
-    payload = json.dumps({"permission": "pull"}).encode("utf-8")
 
-    req = urllib.request.Request(
-        api_url,
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {pat}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-            "User-Agent": "FastCommerce-Delivery/1.0"
-        },
-        method="PUT"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            if resp.status in (201, 204):
-                return True, invite_url, ""
-            diag = f"Unexpected GitHub status {resp.status} for @{clean_user} on {owner}/{repo}"
-            print(f"[GITHUB_INVITE_DIAG] {diag}")
-            return False, repo_web_url, diag
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore").strip()
-        diag = f"GitHub API HTTP {e.code} for @{clean_user} on {owner}/{repo}: {err_body[:240]}"
-        print(f"[GITHUB_INVITE_DIAG] {diag}")
-        return False, repo_web_url, diag
-    except Exception as e:
-        diag = f"GitHub API request failed for @{clean_user} on {owner}/{repo}: {e}"
-        print(f"[GITHUB_INVITE_DIAG] {diag}")
-        return False, repo_web_url, diag
+    # User-owned private repos accept {} (default collaborator access); org repos accept {"permission": "pull"}
+    candidate_bodies = [b"{}", json.dumps({"permission": "pull"}).encode("utf-8")]
+    last_diag = f"Unexpected failure inviting @{clean_user} to {owner}/{repo}"
 
+    for body_bytes in candidate_bodies:
+        req = urllib.request.Request(
+            api_url,
+            data=body_bytes,
+            headers={
+                "Authorization": f"Bearer {pat}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+                "User-Agent": "FastCommerce-Delivery/1.0"
+            },
+            method="PUT"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status in (201, 204):
+                    return True, invite_url, ""
+                last_diag = f"Unexpected GitHub status {resp.status} for @{clean_user} on {owner}/{repo}"
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore").strip()
+            last_diag = f"GitHub API HTTP {e.code} for @{clean_user} on {owner}/{repo}: {err_body[:240]}"
+            print(f"[GITHUB_INVITE_DIAG] {last_diag}")
+            if e.code != 422:
+                break
+        except Exception as e:
+            last_diag = f"GitHub API request failed for @{clean_user} on {owner}/{repo}: {e}"
+            print(f"[GITHUB_INVITE_DIAG] {last_diag}")
+            break
+
+    return False, repo_web_url, last_diag
 
 def send_delivery_email(
     to_email: str,
